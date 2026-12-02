@@ -53,6 +53,8 @@ class MessagesAccumulator:
         self.deferred = False
         self.segments = []
         self.tool_format = None
+        # The tool_use blocks returned, for the auto mode review
+        self.calls = []
         self.finished = False
 
     def start(self):
@@ -116,6 +118,9 @@ class MessagesAccumulator:
             "input": {},
         }
         self.held_whitespace = ""
+        self.calls.append(
+            {"id": block["id"], "name": block["name"], "input": json.loads(call.function.arguments)}
+        )
         events = self.open_block(block)
         events.append(
             self.delta({"type": "input_json_delta", "partial_json": call.function.arguments})
@@ -218,8 +223,22 @@ def error_event(message, kind="api_error"):
 
 
 async def generate_message_events(
-    data, params, tools, prompt, embeddings, input_tokens, request_id, model_name, disconnect
+    data,
+    params,
+    tools,
+    prompt,
+    embeddings,
+    input_tokens,
+    request_id,
+    model_name,
+    disconnect,
+    review=None,
 ):
+    """
+    review, when given, judges the returned tool calls for Claude Code's auto mode; its
+    safeguard_results go on message_delta, which the client waits for before running them.
+    """
+
     accumulator = MessagesAccumulator(data, tools, model_name, input_tokens)
     source = None
     try:
@@ -234,16 +253,25 @@ async def generate_message_events(
         )
         for event in accumulator.start():
             yield event
+        final = None
         async for packet in source:
             await disconnect.poll()
             for event in accumulator.consume(packet):
                 yield event
             if packet["generation"].get("finish_reason"):
-                for event in accumulator.finish(packet["generation"]):
-                    yield event
+                final = accumulator.finish(packet["generation"])
                 break
-        if not accumulator.finished:
+        if final is None:
             raise InvalidModelOutput("Generation ended without a terminal result")
+        *content, message_delta, message_stop = final
+        for event in content:
+            yield event
+        if review is not None:
+            # The finished job lets go of its cache pages before the review starts its own
+            await source.aclose()
+            message_delta["delta"]["safeguard_results"] = await review(accumulator.calls)
+        yield message_delta
+        yield message_stop
     except asyncio.CancelledError:
         raise
     except Exception as exc:

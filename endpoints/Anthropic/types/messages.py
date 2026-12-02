@@ -296,6 +296,9 @@ class MessagesRequest(CountTokensRequest):
     temperature: float | None = Field(default=None, ge=0, le=1)
     top_p: float | None = Field(default=None, ge=0, le=1)
     top_k: int | None = Field(default=None, ge=0)
+    # Claude Code's auto mode asks for a review of the returned tool calls here; a beta
+    # whose entries are read leniently, see utils/auto_mode.py
+    safeguards: list[dict] | None = None
 
     @model_validator(mode="after")
     def check_thinking_budget(self):

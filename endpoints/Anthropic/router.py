@@ -14,6 +14,7 @@ from common.errors import ContextLengthHTTPException
 from common.networking import DisconnectHandler, get_sse_ping_interval
 from common.tabby_config import config
 from endpoints.Anthropic.types.messages import CountTokensRequest, MessagesRequest
+from endpoints.Anthropic.utils.auto_mode import reviewer
 from endpoints.Anthropic.utils.messages import (
     MessageGenerationError,
     collect_message,
@@ -122,6 +123,12 @@ async def messages_request(request: Request, data: MessagesRequest):
             request.state.id,
             model_name,
             disconnect,
+            review=reviewer(
+                data,
+                request.state.id,
+                disconnect,
+                subagent=bool(request.headers.get("x-claude-code-agent-id")),
+            ),
         )
         if data.stream:
             return EventSourceResponse(

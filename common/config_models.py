@@ -75,6 +75,16 @@ class NetworkConfig(BaseConfigModel):
             "Disable fetching external content in response to requests,such as images from URLs."
         ),
     )
+    auto_mode_review: Optional[bool] = Field(
+        True,
+        description=(
+            "Review tool calls for Claude Code's auto mode on the Anthropic Messages\n"
+            "endpoint (default: True). In auto mode, Claude Code asks the server to judge\n"
+            "each tool call before it runs and refuses calls that need the check when no\n"
+            "verdict comes back. The loaded model reviews them in a short second generation.\n"
+            "When off, auto mode reports its check as unavailable and refuses those calls."
+        ),
+    )
     send_tracebacks: Optional[bool] = Field(
         False,
         description=(
