@@ -18,6 +18,7 @@ from endpoints.Anthropic.types.messages import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from endpoints.Anthropic.utils.signature import signature_reasoning
 from endpoints.OAI.types.chat_completion import ChatCompletionRequest
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.responses_input import (
@@ -90,21 +91,30 @@ class ToolSet:
         # or a string such as "true" or '{"a": 1}' comes back as a bool or an object.
         self.param_types = param_types_from_tools(self.chat_tools)
 
+        # Every tool stays in the prompt whatever tool_choice says: tools render first,
+        # so dropping some would change the prompt from its start and defeat the prefix
+        # cache, and a model that can't see the tools invents some. tool_choice is
+        # applied by a one-turn instruction at the end and by the checks on the output.
         choice = data.tool_choice
         self.parallel = not (choice and choice.disable_parallel_tool_use)
         self.required = choice is not None and choice.type in ("any", "tool")
         self.allowed = set(self.tools)
+        self.instruction = None
         if choice is not None and choice.type == "none":
             self.allowed = set()
+            if self.tools:
+                self.instruction = "Do not call any tools in this response; reply with text only."
         elif choice is not None and choice.type == "tool":
             if choice.name not in self.tools:
                 raise MessagesRequestError(
                     f"tool_choice: Tool '{choice.name}' not found in the provided tools"
                 )
             self.allowed = {choice.name}
+            self.instruction = f"Call the {choice.name} tool in this response."
+        elif self.required:
+            self.instruction = "Call one of the available tools in this response."
         if self.required and not self.allowed:
             raise MessagesRequestError("tool_choice: requires at least one tool")
-        self.chat_tools = [t for t in self.chat_tools if t["function"]["name"] in self.allowed]
 
     def validate_calls(self, calls):
         """Raise if a parsed call cannot be released to the client."""
@@ -307,7 +317,8 @@ def adapt_messages(data, vision):
                 if isinstance(block, TextBlock):
                     texts.append(block.text)
                 elif isinstance(block, ThinkingBlock):
-                    thoughts.append(block.thinking)
+                    # Omitted reasoning comes back in the signature
+                    thoughts.append(block.thinking or signature_reasoning(block.signature))
                 elif isinstance(block, ToolUseBlock):
                     pending.append(block.id)
                     calls.append(
@@ -378,6 +389,29 @@ def adapt_messages(data, vision):
     return messages, prefill
 
 
+def add_turn_instruction(messages, prefill, text):
+    """
+    Give an instruction for this response only, after everything the client will send
+    again, so the prompt up to it (tools, system prompt, history) is unchanged and its
+    cache is reused: appended to the final user turn, or added as one. A continued
+    assistant message stays last.
+    """
+
+    index = len(messages) - 1 if prefill else len(messages)
+    previous = messages[index - 1] if index > 0 else None
+    if previous is not None and previous["role"] == "user":
+        content = previous["content"]
+        if isinstance(content, str):
+            previous["content"] = content + BLOCK_SEPARATOR + text
+        else:
+            previous["content"] = content + [
+                {"type": "text", "text": BLOCK_SEPARATOR},
+                {"type": "text", "text": text},
+            ]
+    else:
+        messages.insert(index, {"role": "user", "content": text})
+
+
 def adapt_request(data, vision=False):
     """Build the internal chat request plus the tool policy used to check model output."""
 
@@ -396,7 +430,7 @@ def adapt_request(data, vision=False):
     if config is not None and config.format is not None:
         schema = config.format.schema_
         _schema_validator(schema)
-        if tools.chat_tools:
+        if tools.allowed:
             raise MessagesRequestError(
                 "output_config.format: Structured outputs cannot be combined with tools here"
             )
@@ -413,13 +447,8 @@ def adapt_request(data, vision=False):
     if config is not None and config.effort is not None:
         params["reasoning_effort"] = EFFORTS[config.effort]
 
-    if tools.required:
-        names = ", ".join(sorted(tools.allowed))
-        instruction = f"You must call one of these tools this turn: {names}."
-        if messages[0]["role"] == "system":
-            messages[0]["content"] += BLOCK_SEPARATOR + instruction
-        else:
-            messages.insert(0, {"role": "system", "content": instruction})
+    if tools.instruction:
+        add_turn_instruction(messages, prefill, tools.instruction)
 
     chat = ChatCompletionRequest(
         messages=messages,

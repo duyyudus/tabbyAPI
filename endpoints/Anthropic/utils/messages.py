@@ -7,6 +7,7 @@ from uuid import uuid4
 import anyio
 
 from common.logger import xlogger
+from endpoints.Anthropic.utils.signature import reasoning_signature
 from endpoints.OAI.utils.chat_completion import _resolve_start_in_reasoning, iter_generation_events
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
@@ -46,6 +47,8 @@ class MessagesAccumulator:
         }
         self.index = -1
         self.open = None
+        # Reasoning of the open thinking block when its text is omitted
+        self.omitted = ""
         self.held_whitespace = ""
         self.deferred = False
         self.segments = []
@@ -68,7 +71,9 @@ class MessagesAccumulator:
             return []
         events = []
         if self.open == "thinking":
-            signature = uuid4().hex
+            # Omitted reasoning travels in the signature, to be restored on replay
+            signature = reasoning_signature(self.omitted) if self.omitted else uuid4().hex
+            self.omitted = ""
             events.append(self.delta({"type": "signature_delta", "signature": signature}))
         self.open = None
         events.append({"type": "content_block_stop", "index": self.index})
@@ -97,7 +102,9 @@ class MessagesAccumulator:
         events = []
         if self.open != "thinking":
             events += self.open_block({"type": "thinking", "thinking": "", "signature": ""})
-        if not self.omit_thinking:
+        if self.omit_thinking:
+            self.omitted += text
+        else:
             events.append(self.delta({"type": "thinking_delta", "thinking": text}))
         return events
 

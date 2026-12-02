@@ -1,7 +1,9 @@
 """Anthropic Messages contract tests; no model weights or GPU required."""
 
+import base64
 import json
 import unittest
+import zlib
 from unittest.mock import patch
 
 import httpx
@@ -17,6 +19,11 @@ from endpoints.Anthropic.types.messages import CountTokensRequest, MessagesReque
 from endpoints.Anthropic.utils import messages_input
 from endpoints.Anthropic.utils.messages import MessagesAccumulator, collect_message
 from endpoints.Anthropic.utils.messages_input import MessagesRequestError, adapt_request
+from endpoints.Anthropic.utils.signature import (
+    PREFIX,
+    reasoning_signature,
+    signature_reasoning,
+)
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
 from test_responses import FakeContainer, finish, packet, tool_text
@@ -296,17 +303,20 @@ class InputTests(unittest.TestCase):
         self.assertEqual(chat.max_tokens, 256)
 
     def test_tool_choice(self):
+        both = [READ, {**READ, "name": "Write"}]
         chat, tools = adapt_request(
             request(
-                tools=[READ, {**READ, "name": "Write"}],
+                tools=both,
                 tool_choice={"type": "tool", "name": "Write", "disable_parallel_tool_use": True},
             )
         )
-        self.assertEqual([t.function.name for t in chat.tools], ["Write"])
-        self.assertIn("Write", chat.messages[0].content)
+        self.assertEqual([t.function.name for t in chat.tools], ["Read", "Write"])
+        self.assertEqual(tools.allowed, {"Write"})
+        self.assertEqual(chat.messages[-1].content, "hi\n\nCall the Write tool in this response.")
         self.assertFalse(tools.parallel)
         chat, _ = adapt_request(request(tools=[READ], tool_choice={"type": "none"}))
-        self.assertIsNone(chat.tools)
+        self.assertEqual([t.function.name for t in chat.tools], ["Read"])
+        self.assertIn("Do not call any tools", chat.messages[-1].content)
         self.assertEqual(chat.tool_choice, "none")
         chat, _ = adapt_request(request())
         self.assertEqual(chat.tool_choice, "none")
@@ -314,6 +324,41 @@ class InputTests(unittest.TestCase):
         self.assertEqual(chat.tool_choice, "auto")
         with self.assertRaises(MessagesRequestError):
             adapt_request(request(tools=[READ], tool_choice={"type": "tool", "name": "Nope"}))
+
+    def test_tool_choice_keeps_the_prompt_prefix(self):
+        """A forced or disabled choice changes only the end of the prompt, so the
+        cached prefix of the conversation (tools, system prompt, history) is reused."""
+
+        history = [
+            {"role": "user", "content": "read x"},
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "X"}],
+            },
+        ]
+        base, _ = adapt_request(request(system="sys", tools=[READ, WRITE], messages=history))
+        for choice in ({"type": "none"}, {"type": "any"}, {"type": "tool", "name": "Write"}):
+            with self.subTest(choice=choice):
+                chat, _ = adapt_request(
+                    request(system="sys", tools=[READ, WRITE], messages=history, tool_choice=choice)
+                )
+                self.assertEqual(chat.tools, base.tools)
+                self.assertEqual(chat.messages[: len(base.messages)], base.messages)
+                # After tool results the instruction is a short user turn of its own
+                self.assertEqual(len(chat.messages), len(base.messages) + 1)
+                self.assertEqual(chat.messages[-1].role, "user")
+        # A continued assistant message stays last, the instruction before it
+        prefill = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "The"}]
+        chat, _ = adapt_request(
+            request(tools=[READ], messages=prefill, tool_choice={"type": "none"})
+        )
+        self.assertEqual([m.role for m in chat.messages], ["user", "assistant"])
+        self.assertIn("Do not call any tools", chat.messages[0].content)
+        self.assertTrue(chat.continue_final_message)
 
     def test_open_lists_are_accepted(self):
         """Claude Code sends fields and tools that have no local meaning."""
@@ -551,6 +596,59 @@ class AccumulatorTests(unittest.TestCase):
                 )
                 deltas = [e["delta"]["type"] for e in events if "delta" in e and "index" in e]
                 self.assertEqual(deltas, ["signature_delta"])
+
+    def test_omitted_reasoning_survives_replay(self):
+        """Claude Code asks for display "omitted" and sends blocks back unchanged: the
+        signature carries the reasoning, so the next turn still has it."""
+
+        data = request(thinking={"type": "adaptive", "display": "omitted"})
+        events = self.run_packets(
+            MessagesAccumulator(data, self.tools, "m", 1),
+            [packet([(REASONING, "First, ")]), packet([(REASONING, "read the file.")])],
+            finish(),
+        )
+        signature = next(
+            e["delta"]["signature"]
+            for e in events
+            if e.get("delta", {}).get("type") == "signature_delta"
+        )
+        self.assertTrue(signature.startswith(PREFIX))
+        replay = request(
+            thinking={"type": "adaptive", "display": "omitted"},
+            messages=[
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "", "signature": signature},
+                        {"type": "text", "text": "Done."},
+                    ],
+                },
+                {"role": "user", "content": "next"},
+            ],
+        )
+        chat, _ = adapt_request(replay)
+        self.assertEqual(chat.messages[1].reasoning_content, "First, read the file.")
+        # Shown reasoning keeps a plain signature: the text itself is replayed
+        events = self.run_packets(
+            MessagesAccumulator(self.data, self.tools, "m", 1),
+            [packet([(REASONING, "shown")])],
+            finish(),
+        )
+        signatures = [
+            e["delta"]["signature"]
+            for e in events
+            if e.get("delta", {}).get("type") == "signature_delta"
+        ]
+        self.assertFalse(signatures[0].startswith(PREFIX))
+
+    def test_signature_decoding_is_bounded(self):
+        self.assertEqual(signature_reasoning(reasoning_signature("ok")), "ok")
+        self.assertEqual(signature_reasoning("sig-from-elsewhere"), "")
+        self.assertEqual(signature_reasoning(PREFIX + "not base64!"), "")
+        # A replayed signature is client input: a decompression bomb inflates to nothing
+        bomb = PREFIX + base64.urlsafe_b64encode(zlib.compress(b"0" * (64 << 20))).decode()
+        self.assertEqual(signature_reasoning(bomb), "")
 
     def test_stop_reasons(self):
         cases = [

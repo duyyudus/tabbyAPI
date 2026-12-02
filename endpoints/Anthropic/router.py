@@ -101,7 +101,8 @@ async def messages_request(request: Request, data: MessagesRequest):
     if container.prompt_template is None:
         raise MessagesRequestError("The loaded model requires a chat template")
     params, tools = adapt_request(data, vision=container.use_vision)
-    if tools.chat_tools and not (
+    # Tools the model may call need a parser for its call format
+    if tools.allowed and not (
         container.harmony or container.muse_glimmer or is_supported_format(container.tool_format)
     ):
         raise MessagesRequestError("tools: Configure a supported tool_format for this model")
