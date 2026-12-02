@@ -24,15 +24,17 @@ Two parts, so that a format only has to supply a tokenizer:
   with another declared type is emitted whole when it closes, as the value
   coerce_param_value() parses; a parameter the schema doesn't type falls back
   to type guessing and is held until the accumulated text provably cannot be a
-  JSON literal (see _is_streamable). Values are stripped of surrounding
-  whitespace exactly as the end-of-stream parsers do, so trailing whitespace is
-  held back until later text makes it interior.
+  JSON literal (see _is_streamable). The emitter receives a value as the
+  format's parser reads it, less the whitespace the template puts around every
+  value, which the format's tokenizer removes, and streams it unchanged.
 
   QwenToolCallDeltaStreamer is the tokenizer for the qwen3_coder pseudo-XML
   (<function=NAME> ... <parameter=KEY>VALUE</parameter> ... </function>),
   consuming TOOL-channel text as TagStreamParser produces it (the format's own
-  wrapper tags included) and driving the emitter. Other formats register their
-  tokenizer in DELTA_STREAMERS.
+  wrapper tags included) and driving the emitter. It removes the newline the
+  template writes on each side of a value, as qwen3_coder.unpad() does, holding
+  a value's last newline until it is known whether the close tag follows.
+  Other formats register their tokenizer in DELTA_STREAMERS.
 
 Guarantee: for well-formed calls, the concatenation of all "arguments"
 fragments per index is byte-identical to the arguments string produced by the
@@ -202,36 +204,30 @@ class ToolCallDeltaEmitter:
         self._raw += text
 
         if not self._streaming:
-            stripped = self._raw.strip()
-            if not stripped:
-                return
             if self._declared == "string":
                 streamable = True
             elif self._declared is not None:
                 # A typed non-string value is parsed when it closes
                 streamable = False
             else:
-                streamable = _is_streamable(stripped)
+                # Whitespace around JSON text is not part of it, so an untyped
+                # value is judged by what it holds
+                streamable = _is_streamable(self._raw.strip())
             if streamable:
                 self._streaming = True
-                self._sent = stripped
-                self._emit(deltas, self._arg_fragment(self._param_prefix() + '"' + _esc(stripped)))
+                self._sent = self._raw
+                self._emit(deltas, self._arg_fragment(self._param_prefix() + '"' + _esc(self._raw)))
             return
 
-        # Streaming: the stripped prefix of the raw value grows monotonically;
-        # trailing whitespace stays unemitted until later text makes it
-        # interior, matching the strip() applied by the end-of-stream parser.
-        candidate = self._raw.strip()
-        new = candidate[len(self._sent) :]
-        if new:
-            self._sent = candidate
-            self._emit(deltas, self._arg_fragment(_esc(new)))
+        # Streaming: the value is final text as it arrives
+        self._sent += text
+        self._emit(deltas, self._arg_fragment(_esc(text)))
 
     def close_param(self, deltas: list):
         if self._streaming:
             # Close the JSON string. The streamed content must equal the
-            # stripped raw value; guard against any drift.
-            final = json.dumps(self._raw.strip(), ensure_ascii=False)
+            # value; guard against any drift.
+            final = json.dumps(coerce_param_value(self._raw, "string"), ensure_ascii=False)
             streamed = '"' + _esc(self._sent) + '"'
             if final != streamed:
                 xlogger.error(
@@ -330,6 +326,8 @@ class QwenToolCallDeltaStreamer:
 
         self._state = self._OUT
         self._buf = ""
+        # Until a value's first character is seen, it may be the template's newline
+        self._value_start = False
 
     # The emitter's bookkeeping, as the cross-check and tests read it
     @property
@@ -396,15 +394,30 @@ class QwenToolCallDeltaStreamer:
 
         while True:
             if self._state == self._VALUE:
+                if self._value_start:
+                    if not self._buf:
+                        break
+                    # The newline the template writes after the open tag
+                    if self._buf.startswith("\n"):
+                        self._buf = self._buf[1:]
+                    self._value_start = False
+
                 close = self._buf.find(_PARAM_CLOSE)
                 if close < 0:
                     hold = self._partial_close_hold(self._buf)
-                    consume = self._buf[: len(self._buf) - hold] if hold else self._buf
-                    self._buf = self._buf[len(self._buf) - hold :] if hold else ""
+                    consume = self._buf[: len(self._buf) - hold]
+                    if consume.endswith("\n"):
+                        # The template's newline if the close tag follows it
+                        consume = consume[:-1]
+                    self._buf = self._buf[len(consume) :]
                     emitter.value_text(consume, deltas)
                     break
 
-                emitter.value_text(self._buf[:close], deltas)
+                value = self._buf[:close]
+                if value.endswith("\n"):
+                    # The newline the template writes before the close tag
+                    value = value[:-1]
+                emitter.value_text(value, deltas)
                 self._buf = self._buf[close + len(_PARAM_CLOSE) :]
                 emitter.close_param(deltas)
                 self._state = self._OUT
@@ -452,6 +465,7 @@ class QwenToolCallDeltaStreamer:
             else:
                 emitter.open_param(name.strip(), deltas)
                 self._state = self._VALUE
+                self._value_start = True
 
         return deltas
 

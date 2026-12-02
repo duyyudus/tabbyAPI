@@ -3,11 +3,13 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 from endpoints.OAI.types.tools import ToolSpec
 from endpoints.OAI.utils import tools as tools_module
 from endpoints.OAI.utils.toolcall_formats import glm4_5, hy3, minimax_m2, qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.common import coerce_param_value, param_types_from_tools
+from endpoints.OAI.utils import toolcall_stream
 from endpoints.OAI.utils.toolcall_stream import QwenToolCallDeltaStreamer, make_delta_streamer
 
 LT, GT = chr(60), chr(62)
@@ -56,7 +58,11 @@ class ParamTypesTests(unittest.TestCase):
         self.assertEqual(param_types_from_tools(None), {})
 
     def test_coercion_follows_the_declared_type(self):
-        self.assertEqual(coerce_param_value("\n123\n", "string"), "123")
+        # The format's parser has already removed the template's whitespace, so
+        # whatever whitespace is left belongs to the value
+        self.assertEqual(coerce_param_value("\n123\n", "string"), "\n123\n")
+        self.assertEqual(coerce_param_value(" 123\n", "integer"), 123)
+        self.assertEqual(coerce_param_value("  indented\n"), "  indented\n")
         self.assertEqual(coerce_param_value('{"a": 1}', "string"), '{"a": 1}')
         self.assertEqual(coerce_param_value("true", "string"), "true")
         self.assertEqual(coerce_param_value("123", "integer"), 123)
@@ -220,3 +226,79 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def glm_call(name, params):
+    """A call as GLM's template writes it: nothing around a value."""
+
+    pairs = "".join(
+        f"{LT}arg_key{GT}{k}{LT}/arg_key{GT}{LT}arg_value{GT}{v}{LT}/arg_value{GT}"
+        for k, v in params
+    )
+    return f"{LT}tool_call{GT}{name}{pairs}{LT}/tool_call{GT}"
+
+
+# Values whose own whitespace is content: indentation for an edit, a file's final
+# newline, blank lines, and degenerate values
+WHITESPACE_VALUES = [
+    "        return 1",
+    "import os\nprint(os.getcwd())\n",
+    "    if a:\n        b\n",
+    "\n\nafter two blank lines",
+    "trailing spaces   ",
+    "\n",
+    "\n\n",
+    "  ",
+    "",
+    "x",
+]
+
+
+class ValueWhitespaceTests(unittest.TestCase):
+    """A value rendered the way the model's template writes it parses back unchanged."""
+
+    types = param_types_from_tools(TOOLS)
+
+    def test_glm_value_keeps_its_whitespace(self):
+        for value in WHITESPACE_VALUES:
+            with self.subTest(value=value):
+                text = glm_call("write_file", [("path", "a.py"), ("content", value)])
+                (call,) = glm4_5.parse_toolcalls(text, param_types=self.types)
+                self.assertEqual(json.loads(call.function.arguments)["content"], value)
+
+    def test_qwen_value_loses_only_the_template_newlines(self):
+        for value in WHITESPACE_VALUES:
+            with self.subTest(value=value):
+                text = qwen_call("write_file", [("path", "a.py"), ("content", value)])
+                (call,) = qwen3_coder.parse_toolcalls(text, param_types=self.types)
+                self.assertEqual(json.loads(call.function.arguments)["content"], value)
+        # A value written without the template's newlines is taken as it is
+        text = f"{LT}function=write_file{GT}{LT}parameter=content{GT}  x{LT}/parameter{GT}{LT}/function{GT}"
+        (call,) = qwen3_coder.parse_toolcalls(text, param_types=self.types)
+        self.assertEqual(json.loads(call.function.arguments)["content"], "  x")
+
+    def test_qwen_stream_matches_the_parse_at_any_chunking(self):
+        for types in (self.types, None):
+            for value in WHITESPACE_VALUES:
+                text = qwen_call("write_file", [("content", value), ("path", "a.py")])
+                expected = qwen3_coder.parse_toolcalls(text, param_types=types)[0]
+                for n in (1, 2, 3, 7, len(text)):
+                    with self.subTest(typed=types is not None, value=value, chunk=n):
+                        with patch.object(toolcall_stream.xlogger, "error") as error:
+                            streamer, _, assembled = stream(text, types, n)
+                            streamer.verify(text, "test")
+                        self.assertEqual(assembled[0]["args"], expected.function.arguments)
+                        error.assert_not_called()
+                if types is not None:
+                    self.assertEqual(json.loads(expected.function.arguments)["content"], value)
+
+    def test_reindented_edit_stays_a_change(self):
+        """Indentation is all that differs, so stripping it made the edit a no-op."""
+
+        params = [("path", "a.py"), ("content", "    x = 1"), ("mode", "1")]
+        for parse, text in (
+            (glm4_5.parse_toolcalls, glm_call("write_file", params)),
+            (qwen3_coder.parse_toolcalls, qwen_call("write_file", params)),
+        ):
+            (call,) = parse(text, param_types=self.types)
+            self.assertEqual(json.loads(call.function.arguments)["content"], "    x = 1")

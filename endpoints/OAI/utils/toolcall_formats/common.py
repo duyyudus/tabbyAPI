@@ -73,32 +73,32 @@ def param_types_from_tools(tools) -> ParamTypes:
 
 
 def coerce_param_value(raw: str, declared: Optional[str] = None) -> any:
-    """Coerce a raw parameter value string to the appropriate Python type.
+    """Coerce a parameter value to the appropriate Python type.
+
+    raw is the value as the model wrote it, less only the whitespace the
+    format's template puts around every value, which the format's parser
+    removes. Whitespace of the value's own is content: a file's final newline,
+    an edit's indentation.
 
     Strategy (safe, no eval()):
-      1. Strip leading/trailing newlines (official template emits \\n
-         after opening tag and before closing tag).
-      2. A parameter the tool schema declares as `string` is returned as is:
+      1. A parameter the tool schema declares as `string` is returned as is:
          "123" stays a string, and a streaming parser can emit it as it is
          generated without waiting to learn its type.
-      3. Otherwise try json.loads (objects, arrays, numbers, bools, null)
-         and fall back to the plain string.
+      2. Otherwise try json.loads (objects, arrays, numbers, bools, null),
+         where whitespace around the JSON text is not part of the value,
+         and fall back to the plain string, unchanged.
     """
-    # Strip template-inserted newlines around values
-    stripped = raw.strip()
 
     if declared == "string":
-        return stripped
+        return raw
 
-    # Empty string
-    if not stripped:
-        return ""
-
-    # Try JSON parse (handles objects, arrays, numbers, booleans, null)
-    try:
-        return json.loads(stripped)
-    except (json.JSONDecodeError, ValueError):
-        pass
+    stripped = raw.strip()
+    if stripped:
+        # Try JSON parse (handles objects, arrays, numbers, booleans, null)
+        try:
+            return json.loads(stripped)
+        except (json.JSONDecodeError, ValueError):
+            pass
 
     # Fall back to string — never eval()
-    return stripped
+    return raw

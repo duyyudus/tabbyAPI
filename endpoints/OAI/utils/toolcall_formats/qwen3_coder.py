@@ -40,6 +40,20 @@ _FUNC = re.compile(r"<function=([^>\s]+)[^>]*>(.*?)</function>", re.DOTALL)
 _PARAM = re.compile(r"<parameter=([^>\s]+)[^>]*>(.*?)</parameter>", re.DOTALL)
 
 
+def unpad(value: str) -> str:
+    """
+    A value less the newline the template writes on each side of it
+    ('<parameter=KEY>\\n' VALUE '\\n</parameter>'). Whitespace beyond those
+    is the value's own; a value written without them is taken as it is.
+    """
+
+    if value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\n"):
+        value = value[:-1]
+    return value
+
+
 def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     # If there are outer <tool_call> wrappers, unwrap them; otherwise use the whole text
     segments: list[tuple[str, str]] = []  # (raw, inner)
@@ -62,8 +76,7 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
             args: dict[str, any] = {}
             for pm in _PARAM.finditer(func_body):
                 key = pm.group(1).strip()
-                val = pm.group(2).strip()
-                val = coerce_param_value(val, declared.get(key))
+                val = coerce_param_value(unpad(pm.group(2)), declared.get(key))
                 args[key] = val
 
             args_json = json.dumps(args, ensure_ascii=False)
