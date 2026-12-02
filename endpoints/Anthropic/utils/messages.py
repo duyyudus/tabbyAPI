@@ -32,8 +32,8 @@ class MessagesAccumulator:
         self.tools = tools
         self.stop_sequences = getattr(data, "stop_sequences", None) or []
         thinking = data.thinking
-        self.show_thinking = thinking is not None and thinking.type != "disabled"
-        self.omit_thinking = self.show_thinking and thinking.display == "omitted"
+        self.show_thinking = thinking is not None and thinking.type in ("enabled", "adaptive")
+        self.omit_thinking = self.show_thinking and thinking.display in ("omitted", "updates")
         self.message = {
             "id": "msg_" + uuid4().hex[:24],
             "type": "message",
@@ -146,7 +146,9 @@ class MessagesAccumulator:
             if channel == TOOL and not limited:
                 # A token-limit stop may truncate a call, which is never released.
                 try:
-                    found = parse_toolcalls(text, self.tool_format, strict=True)
+                    found = parse_toolcalls(
+                        text, self.tool_format, self.tools.param_types, strict=True
+                    )
                     self.tools.validate_calls(found)
                 except Exception as exc:
                     raise InvalidModelOutput(

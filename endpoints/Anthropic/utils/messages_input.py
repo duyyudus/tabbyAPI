@@ -19,6 +19,7 @@ from endpoints.Anthropic.types.messages import (
     ToolUseBlock,
 )
 from endpoints.OAI.types.chat_completion import ChatCompletionRequest
+from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.responses_input import (
     ResponseRequestError,
     schema_validator,
@@ -85,6 +86,9 @@ class ToolSet:
             )
         if ignored:
             warn_ignored_tools(ignored)
+        # Formats that write argument values as bare text need the declared types,
+        # or a string such as "true" or '{"a": 1}' comes back as a bool or an object.
+        self.param_types = param_types_from_tools(self.chat_tools)
 
         choice = data.tool_choice
         self.parallel = not (choice and choice.disable_parallel_tool_use)
@@ -127,20 +131,33 @@ def system_text(system):
     return BLOCK_SEPARATOR.join(block.text for block in blocks) or None
 
 
-def image_part(block, vision):
+def omitted_part(kind, reason, omitted, where, title=None):
+    """Stand in for a block the model cannot read.
+
+    The block stays in the client's history and is replayed on every later turn, so
+    rejecting it would fail the rest of the conversation. The note tells the model
+    what it was given instead.
+    """
+
+    omitted.append(f"{kind.lower()} at {where}")
+    name = f'{kind} "{title}"' if title else kind
+    return {"type": "text", "text": f"[{name} omitted: {reason}]"}
+
+
+def image_part(block, vision, omitted, where):
     if not vision:
-        raise MessagesRequestError("The loaded model does not support image input")
+        return omitted_part("Image", "this model cannot view images", omitted, where)
     source = block.source
     if source.type == "base64":
         url = f"data:{source.media_type};base64,{source.data}"
     elif source.type == "url":
         url = source.url
     else:
-        raise MessagesRequestError("File sources are not supported for images")
+        return omitted_part("Image", "file sources are not supported", omitted, where)
     return {"type": "image_url", "image_url": {"url": url}}
 
 
-def content_parts(blocks, vision, where):
+def content_parts(blocks, vision, where, omitted):
     """Convert user-side blocks to chat parts; the text of each block stays separate."""
 
     parts = []
@@ -148,7 +165,7 @@ def content_parts(blocks, vision, where):
         if isinstance(block, TextBlock):
             parts.append({"type": "text", "text": block.text})
         elif isinstance(block, ImageBlock):
-            parts.append(image_part(block, vision))
+            parts.append(image_part(block, vision, omitted, where))
         elif isinstance(block, DocumentBlock):
             header = [text for text in (block.title, block.context) if text]
             source = block.source
@@ -159,11 +176,10 @@ def content_parts(blocks, vision, where):
                     parts.append({"type": "text", "text": BLOCK_SEPARATOR.join(header)})
                 inner = source.content
                 inner = [TextBlock(text=inner)] if isinstance(inner, str) else inner
-                parts += content_parts(inner, vision, where)
+                parts += content_parts(inner, vision, where, omitted)
             else:
-                raise MessagesRequestError(
-                    f"{where}: Only plain text and content documents are supported"
-                )
+                reason = "only plain text documents can be read"
+                parts.append(omitted_part("Document", reason, omitted, where, block.title))
         elif isinstance(block, SearchResultBlock):
             text = BLOCK_SEPARATOR.join(item.text for item in block.content)
             parts.append(
@@ -176,6 +192,12 @@ def content_parts(blocks, vision, where):
                 f"{where}: Unsupported content block type in this position: {block.type}"
             )
     return parts
+
+
+def join_text(*texts):
+    """Join the text of separate blocks, skipping empty ones such as omitted thinking."""
+
+    return BLOCK_SEPARATOR.join(text for text in texts if text)
 
 
 def join_parts(parts):
@@ -219,7 +241,7 @@ class Conversation:
         last = self.messages[-1] if self.messages else None
         if last is not None and last["role"] == "assistant" and not last["tool_calls"]:
             last["parts"] += [{"type": "text", "text": text}] if text else []
-            last["reasoning"] += reasoning
+            last["reasoning"] = join_text(last["reasoning"], reasoning)
             last["tool_calls"] += calls
         else:
             self.messages.append(
@@ -258,6 +280,7 @@ def adapt_messages(data, vision):
 
     conversation = Conversation(system_text(data.system))
     pending = []
+    omitted = []
     for index, message in enumerate(data.messages):
         where = f"messages.{index}"
         blocks = (
@@ -279,12 +302,12 @@ def adapt_messages(data, vision):
                     f"immediately after: {', '.join(pending)}. Each `tool_use` block must "
                     "have a corresponding `tool_result` block in the next message."
                 )
-            texts, reasoning, calls = [], "", []
+            texts, thoughts, calls = [], [], []
             for block in blocks:
                 if isinstance(block, TextBlock):
                     texts.append(block.text)
                 elif isinstance(block, ThinkingBlock):
-                    reasoning += block.thinking
+                    thoughts.append(block.thinking)
                 elif isinstance(block, ToolUseBlock):
                     pending.append(block.id)
                     calls.append(
@@ -301,7 +324,7 @@ def adapt_messages(data, vision):
                         f"{where}: Unsupported content block type in assistant messages: "
                         f"{block.type}"
                     )
-            conversation.assistant(BLOCK_SEPARATOR.join(texts), reasoning, calls)
+            conversation.assistant(BLOCK_SEPARATOR.join(texts), join_text(*thoughts), calls)
             continue
 
         results = [block for block in blocks if isinstance(block, ToolResultBlock)]
@@ -316,7 +339,7 @@ def adapt_messages(data, vision):
             content = block.content
             if isinstance(content, str):
                 content = [TextBlock(text=content)] if content else []
-            parts = content_parts(content, vision, where)
+            parts = content_parts(content, vision, where, omitted)
             conversation.tool(block.tool_use_id, join_parts(parts))
         if pending:
             raise MessagesRequestError(
@@ -325,7 +348,16 @@ def adapt_messages(data, vision):
                 "`tool_result` block in the next message."
             )
         others = [block for block in blocks if not isinstance(block, ToolResultBlock)]
-        conversation.user(content_parts(others, vision, where))
+        conversation.user(content_parts(others, vision, where, omitted))
+
+    if omitted:
+        # Replayed history repeats the same blocks every turn; only new ones warrant a warning.
+        latest = f" at messages.{len(data.messages) - 1}"
+        new = any(item.endswith(latest) for item in omitted)
+        (xlogger.warning if new else xlogger.debug)(
+            "Replaced content the loaded model cannot read with placeholders",
+            {"blocks": ", ".join(omitted)},
+        )
 
     messages = conversation.render()
     prefill = bool(messages) and messages[-1]["role"] == "assistant"
@@ -393,7 +425,9 @@ def adapt_request(data, vision=False):
         messages=messages,
         tools=tools.chat_tools or None,
         n=1,
-        tool_choice="auto",
+        # With no tool available the parser must not split calls out: what the model
+        # writes anyway stays text, as no tool_use block may be returned.
+        tool_choice="auto" if tools.allowed else "none",
         json_schema=schema,
         enable_thinking=thinking_on,
         add_generation_prompt=not prefill,

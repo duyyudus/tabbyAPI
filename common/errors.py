@@ -3,7 +3,15 @@ from fastapi.responses import JSONResponse
 
 
 class ContextLengthExceededError(ValueError):
-    """Raised when a tokenized prompt exceeds the loaded model's context limit."""
+    """Raised when a tokenized prompt exceeds the loaded model's context limit.
+
+    tokens and limit, when known, are the prompt length and the longest prompt that fits.
+    """
+
+    def __init__(self, message: str, tokens: int | None = None, limit: int | None = None):
+        super().__init__(message)
+        self.tokens = tokens
+        self.limit = limit
 
 
 class EmptyPromptError(ValueError):
@@ -29,8 +37,10 @@ class LoopDetectedError(RuntimeError):
 class ContextLengthHTTPException(HTTPException):
     """HTTP error for OpenAI-compatible context overflow responses."""
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, tokens: int | None = None, limit: int | None = None):
         super().__init__(status_code=400, detail=message)
+        self.tokens = tokens
+        self.limit = limit
 
 
 def context_length_error_content(message: str) -> dict:
@@ -107,7 +117,9 @@ def validate_context_requirements(
     if context_len > max_seq_len:
         raise ContextLengthExceededError(
             f"Prompt length {context_len} exceeds the available context size "
-            f"of {max_seq_len} tokens (this model's maximum context length)"
+            f"of {max_seq_len} tokens (this model's maximum context length)",
+            tokens=context_len,
+            limit=max_seq_len,
         )
 
     # One output token, plus the one past it the engine budgets for (Job.prepare_for_queue)
@@ -118,5 +130,7 @@ def validate_context_requirements(
             f"{required_tokens} cache tokens (the prompt, one output token and the one past it"
             + (f", and a {draft_headroom}-token speculative window" if draft_headroom else "")
             + f"), which exceeds the available context size of {cache_capacity} tokens "
-            "(this model's maximum context length)"
+            "(this model's maximum context length)",
+            tokens=context_len,
+            limit=cache_capacity - 2 - draft_headroom,
         )

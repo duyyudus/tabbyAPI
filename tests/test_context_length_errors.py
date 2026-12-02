@@ -84,6 +84,7 @@ class ContextLengthErrorTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("exceeds the available context size", str(raised.exception))
         self.assertIn("maximum context length", str(raised.exception))
+        self.assertEqual((raised.exception.tokens, raised.exception.limit), (4097, 4096))
 
     def test_preflight_only_requires_room_to_start(self):
         """The engine caps the response at the room left in the cache, so a request
@@ -99,6 +100,8 @@ class ContextLengthErrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("leaves no room to generate", str(raised.exception))
         self.assertIn("needs 4097 cache tokens", str(raised.exception))
         self.assertIn("exceeds the available context size of 4096 tokens", str(raised.exception))
+        # The longest prompt that fits is the 4,094 tokens accepted above
+        self.assertEqual((raised.exception.tokens, raised.exception.limit), (4095, 4094))
 
     def test_streaming_preflight_returns_400_for_context_length_error(self):
         error = ContextLengthExceededError("Prompt length 9 is greater than max_seq_len 8")
@@ -228,5 +231,6 @@ class DraftHeadroomTests(unittest.TestCase):
             validate_context_requirements(65504, 65536, 65536, draft_headroom=31)
         self.assertIn("31-token speculative window", str(raised.exception))
         self.assertIn("needs 65537 cache tokens", str(raised.exception))
+        self.assertEqual((raised.exception.tokens, raised.exception.limit), (65504, 65503))
         # Without a drafter the same prompt fits
         validate_context_requirements(65504, 65536, 65536)

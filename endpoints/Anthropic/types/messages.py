@@ -235,23 +235,35 @@ ToolChoice = Annotated[
 ]
 
 
+# "updates" returns progress notes between tool calls in place of the reasoning,
+# which local models don't write; it is served like "omitted".
+ThinkingDisplay = Literal["summarized", "omitted", "updates"]
+
+
 class ThinkingEnabled(WireModel):
     type: Literal["enabled"]
     budget_tokens: int = Field(ge=1024)
-    display: Literal["summarized", "omitted"] | None = None
+    display: ThinkingDisplay | None = None
 
 
 class ThinkingAdaptive(WireModel):
     type: Literal["adaptive"]
-    display: Literal["summarized", "omitted"] | None = None
+    display: ThinkingDisplay | None = None
 
 
 class ThinkingDisabled(WireModel):
     type: Literal["disabled"]
 
 
+class ThinkingBetweenTools(WireModel):
+    """How models that cannot disable thinking are asked to turn it off; served as disabled."""
+
+    type: Literal["between_tools"]
+
+
 Thinking = Annotated[
-    Union[ThinkingEnabled, ThinkingAdaptive, ThinkingDisabled], Field(discriminator="type")
+    Union[ThinkingEnabled, ThinkingAdaptive, ThinkingDisabled, ThinkingBetweenTools],
+    Field(discriminator="type"),
 ]
 
 

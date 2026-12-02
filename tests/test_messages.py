@@ -14,6 +14,7 @@ from common.errors import ContextLengthHTTPException
 from common.networking import add_request_id
 from endpoints.Anthropic.router import router
 from endpoints.Anthropic.types.messages import CountTokensRequest, MessagesRequest
+from endpoints.Anthropic.utils import messages_input
 from endpoints.Anthropic.utils.messages import MessagesAccumulator, collect_message
 from endpoints.Anthropic.utils.messages_input import MessagesRequestError, adapt_request
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
@@ -29,6 +30,44 @@ READ = {
         "required": ["path"],
     },
 }
+
+
+WRITE = {
+    "name": "Write",
+    "input_schema": {
+        "type": "object",
+        "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}},
+        "required": ["file_path", "content"],
+    },
+}
+BASH = {
+    "name": "Bash",
+    "input_schema": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}},
+        "required": ["command"],
+    },
+}
+TODO = {
+    "name": "TodoWrite",
+    "input_schema": {
+        "type": "object",
+        "properties": {"todos": {"type": "array", "items": {"type": "object"}}},
+        "required": ["todos"],
+    },
+}
+PNG = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+
+
+def glm_tool_text(name, arguments):
+    """A glm4_5 call as models write it: string values bare, other values as JSON."""
+
+    pairs = "".join(
+        f"<arg_key>{key}</arg_key>"
+        f"<arg_value>{item if isinstance(item, str) else json.dumps(item)}</arg_value>"
+        for key, item in arguments.items()
+    )
+    return f"<tool_call>{name}{pairs}</tool_call>"
 
 
 def request(**fields):
@@ -136,6 +175,36 @@ class InputTests(unittest.TestCase):
         self.assertEqual(chat.tools[0].function.parameters, READ["input_schema"])
         self.assertTrue(tools.parallel)
 
+    def test_separate_thinking_blocks_stay_separate(self):
+        data = request(
+            thinking={"type": "adaptive"},
+            messages=[
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "First idea.", "signature": "s"},
+                        {"type": "text", "text": "a"},
+                        {"type": "thinking", "thinking": "", "signature": "s"},
+                        {"type": "thinking", "thinking": "Second idea.", "signature": "s"},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "Third idea.", "signature": "s"},
+                        {"type": "text", "text": "b"},
+                    ],
+                },
+                {"role": "user", "content": "go"},
+            ],
+        )
+        chat, _ = adapt_request(data)
+        self.assertEqual(
+            chat.messages[1].reasoning_content, "First idea.\n\nSecond idea.\n\nThird idea."
+        )
+        self.assertEqual(chat.messages[1].content, "a\n\nb")
+
     def test_tool_pairing_is_enforced(self):
         use = {
             "role": "assistant",
@@ -212,6 +281,11 @@ class InputTests(unittest.TestCase):
             adapt_request(
                 request(tools=[READ], tool_choice={"type": "any"}, thinking={"type": "adaptive"})
             )
+        # How models that cannot disable thinking are asked to turn it off
+        chat, _ = adapt_request(request(thinking={"type": "between_tools"}))
+        self.assertFalse(chat.enable_thinking)
+        chat, _ = adapt_request(request(thinking={"type": "adaptive", "display": "updates"}))
+        self.assertTrue(chat.enable_thinking)
 
     def test_sampling_and_stop_sequences(self):
         chat, _ = adapt_request(
@@ -233,6 +307,11 @@ class InputTests(unittest.TestCase):
         self.assertFalse(tools.parallel)
         chat, _ = adapt_request(request(tools=[READ], tool_choice={"type": "none"}))
         self.assertIsNone(chat.tools)
+        self.assertEqual(chat.tool_choice, "none")
+        chat, _ = adapt_request(request())
+        self.assertEqual(chat.tool_choice, "none")
+        chat, _ = adapt_request(request(tools=[READ]))
+        self.assertEqual(chat.tool_choice, "auto")
         with self.assertRaises(MessagesRequestError):
             adapt_request(request(tools=[READ], tool_choice={"type": "tool", "name": "Nope"}))
 
@@ -280,41 +359,7 @@ class InputTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValidationError):
                 request(**fields)
         for fields in (
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "document",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "application/pdf",
-                                    "data": "AA==",
-                                },
-                            }
-                        ],
-                    }
-                ]
-            },
             {"messages": [{"role": "user", "content": [{"type": "mystery"}]}]},
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "image/png",
-                                    "data": "AA==",
-                                },
-                            }
-                        ],
-                    }
-                ]
-            },
             {"tools": [{"name": "t", "input_schema": {"type": "string"}}]},
             {"tools": [READ, READ]},
             {
@@ -356,6 +401,57 @@ class InputTests(unittest.TestCase):
         self.assertEqual(parts[0].image_url.url, "data:image/png;base64,AA==")
         self.assertEqual(parts[2].text, "Doc\n\nbody")
         self.assertEqual(parts[4].image_url.url, "https://x/y.png")
+
+    def test_unreadable_content_becomes_placeholders(self):
+        """An image or PDF stays in the client's history, so rejecting it would fail
+        every later turn of the conversation."""
+
+        pdf = {
+            "type": "document",
+            "title": "Spec",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="},
+        }
+        messages = [
+            {"role": "user", "content": [PNG, {"type": "text", "text": "what is this?"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "a"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [PNG]},
+                    pdf,
+                ],
+            },
+        ]
+        image_note = "[Image omitted: this model cannot view images]"
+        with patch.object(messages_input.xlogger, "warning") as warning:
+            chat, _ = adapt_request(request(tools=[READ], messages=messages))
+            self.assertEqual(chat.messages[0].content, image_note + "\n\nwhat is this?")
+            self.assertEqual(chat.messages[2].content, image_note)
+            self.assertEqual(
+                chat.messages[3].content,
+                '[Document "Spec" omitted: only plain text documents can be read]',
+            )
+            # Replayed on later turns, the same blocks are no longer worth a warning
+            later = messages + [
+                {"role": "assistant", "content": "It is a diagram."},
+                {"role": "user", "content": "thanks"},
+            ]
+            chat, _ = adapt_request(request(tools=[READ], messages=later))
+            self.assertEqual(chat.messages[-1].content, "thanks")
+        self.assertEqual(warning.call_count, 1)
+
+        file_image = {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+        chat, _ = adapt_request(
+            request(messages=[{"role": "user", "content": [file_image]}]), vision=True
+        )
+        self.assertEqual(
+            chat.messages[0].content, "[Image omitted: file sources are not supported]"
+        )
 
     def test_count_tokens_request_has_no_generation_fields(self):
         data = CountTokensRequest(model="m", messages=[{"role": "user", "content": "hi"}])
@@ -426,27 +522,35 @@ class AccumulatorTests(unittest.TestCase):
         self.assertEqual(events[0]["message"]["usage"]["input_tokens"], 10)
 
     def test_thinking_hidden_unless_requested(self):
-        data = request()
-        _, tools = adapt_request(data)
-        events = self.run_packets(
-            MessagesAccumulator(data, tools, "m", 1),
-            [packet([(REASONING, "secret"), (CONTENT, "hi")])],
-            finish(),
-        )
-        self.assertEqual(
-            [e["content_block"]["type"] for e in events if e["type"] == "content_block_start"],
-            ["text"],
-        )
+        for thinking in (None, {"type": "disabled"}, {"type": "between_tools"}):
+            with self.subTest(thinking=thinking):
+                data = request(thinking=thinking)
+                _, tools = adapt_request(data)
+                events = self.run_packets(
+                    MessagesAccumulator(data, tools, "m", 1),
+                    [packet([(REASONING, "secret"), (CONTENT, "hi")])],
+                    finish(),
+                )
+                self.assertEqual(
+                    [
+                        e["content_block"]["type"]
+                        for e in events
+                        if e["type"] == "content_block_start"
+                    ],
+                    ["text"],
+                )
 
     def test_omitted_thinking_display(self):
-        data = request(thinking={"type": "adaptive", "display": "omitted"})
-        events = self.run_packets(
-            MessagesAccumulator(data, self.tools, "m", 1),
-            [packet([(REASONING, "secret")])],
-            finish(),
-        )
-        self.assertFalse(any(e.get("delta", {}).get("type") == "thinking_delta" for e in events))
-        self.assertTrue(any(e.get("delta", {}).get("type") == "signature_delta" for e in events))
+        for display in ("omitted", "updates"):
+            with self.subTest(display=display):
+                data = request(thinking={"type": "adaptive", "display": display})
+                events = self.run_packets(
+                    MessagesAccumulator(data, self.tools, "m", 1),
+                    [packet([(REASONING, "secret")])],
+                    finish(),
+                )
+                deltas = [e["delta"]["type"] for e in events if "delta" in e and "index" in e]
+                self.assertEqual(deltas, ["signature_delta"])
 
     def test_stop_reasons(self):
         cases = [
@@ -499,11 +603,37 @@ class AccumulatorTests(unittest.TestCase):
         starts = [e for e in events if e["type"] == "content_block_start"]
         self.assertEqual(len(starts), 1)
 
+    def test_bare_argument_values_keep_declared_types(self):
+        """Formats that write values as bare text are parsed with the declared types:
+        a JSON file's content or the command "true" must stay strings."""
+
+        calls = [
+            ("Write", {"file_path": "a.json", "content": '{"a": 1}'}),
+            ("Write", {"file_path": "n.txt", "content": "42"}),
+            ("Bash", {"command": "true", "timeout": 5}),
+            ("TodoWrite", {"todos": [{"content": "x"}]}),
+        ]
+        data = request(tools=[WRITE, BASH, TODO])
+        _, tools = adapt_request(data)
+        for tool_format, write in (("qwen3_coder", tool_text), ("glm4_5", glm_tool_text)):
+            with self.subTest(tool_format=tool_format):
+                text = "".join(write(n, args) for n, args in calls)
+                accumulator = MessagesAccumulator(data, tools, "m", 1)
+                accumulator.consume(
+                    {"events": [(TOOL, text)], "generation": {}, "tool_format": tool_format}
+                )
+                inputs = [
+                    json.loads(e["delta"]["partial_json"])
+                    for e in accumulator.finish(finish())
+                    if e.get("delta", {}).get("type") == "input_json_delta"
+                ]
+                self.assertEqual(inputs, [args for _, args in calls])
+
     def test_strict_tool_schema_enforced(self):
         data = request(tools=[{**READ, "strict": True}])
         _, tools = adapt_request(data)
         accumulator = MessagesAccumulator(data, tools, "m", 1)
-        accumulator.consume(packet([(TOOL, tool_text("Read", {"path": 3}))]))
+        accumulator.consume(packet([(TOOL, tool_text("Read", {"file": "x"}))]))
         with self.assertRaises(InvalidModelOutput):
             accumulator.finish(finish())
 
@@ -589,11 +719,32 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             model,
             "check_context_length",
-            side_effect=ContextLengthHTTPException("Prompt length 9 exceeds 8"),
+            side_effect=ContextLengthHTTPException("Prompt length 9 exceeds 8", 9, 8),
         ):
             response = await self.client.post("/v1/messages", json=self.body())
         self.assertEqual(response.status_code, 400)
-        self.assertTrue(response.json()["error"]["message"].startswith("prompt is too long"))
+        self.assertEqual(
+            response.json()["error"]["message"], "prompt is too long: 9 tokens > 8 maximum"
+        )
+        with patch.object(
+            model,
+            "check_context_length",
+            side_effect=ContextLengthHTTPException("Prompt length 9 exceeds 8"),
+        ):
+            response = await self.client.post("/v1/messages", json=self.body())
+        self.assertEqual(
+            response.json()["error"]["message"], "prompt is too long: Prompt length 9 exceeds 8"
+        )
+
+    async def test_tool_call_without_available_tools_stays_text(self):
+        call = tool_text("Read", {"path": "x"})
+        for fields in ({}, {"tools": [READ], "tool_choice": {"type": "none"}}):
+            with self.subTest(fields=fields):
+                self.container.chunks = [{"text": "Sure. " + call}, finish()]
+                response = await self.client.post("/v1/messages", json=self.body(**fields))
+                message = response.json()
+                self.assertEqual(message["stop_reason"], "end_turn")
+                self.assertEqual(message["content"], [{"type": "text", "text": "Sure. " + call}])
 
     async def test_auth_error_shape(self):
         app = make_app()

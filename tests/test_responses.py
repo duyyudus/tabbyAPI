@@ -111,12 +111,21 @@ def packet(events, **generation):
 
 
 def tool_text(name="read", arguments=None):
+    """A qwen3_coder call as its template writes it: string values bare, other values
+    as JSON, with a newline on each side of a value."""
     args = arguments or {"path": "x"}
     return (
         "<tool_call><function="
         + name
         + ">"
-        + "".join("<parameter=" + k + ">" + json.dumps(v) + "</parameter>" for k, v in args.items())
+        + "".join(
+            "<parameter="
+            + k
+            + ">\n"
+            + (v if isinstance(v, str) else json.dumps(v))
+            + "\n</parameter>"
+            for k, v in args.items()
+        )
         + "</function></tool_call>"
     )
 
@@ -754,6 +763,17 @@ class AccumulatorTests(unittest.TestCase):
         acc.finish(finish())
         self.assertEqual(json.loads(acc.response.output[0].arguments)["edits"], edits)
 
+    def test_bare_argument_values_keep_declared_types(self):
+        acc = self.make(tools=[FUNCTION])
+        raw = "".join(
+            f"<tool_call>read<arg_key>path</arg_key><arg_value>{value}</arg_value></tool_call>"
+            for value in ('{"a": 1}', "123")
+        )
+        acc.consume({"events": [(TOOL, raw)], "generation": {}, "tool_format": "glm4_5"})
+        acc.finish(finish())
+        paths = [json.loads(item.arguments)["path"] for item in acc.response.output]
+        self.assertEqual(paths, ['{"a": 1}', "123"])
+
     def test_bad_edit_argument_reports_field_without_dumping_value(self):
         acc = self.make(tools=[EDIT])
         raw = (
@@ -810,7 +830,7 @@ class AccumulatorTests(unittest.TestCase):
     def test_bad_calls_fail_before_any_tool_emitted(self):
         for options, text in [
             ({"tools": [FUNCTION]}, tool_text("missing")),
-            ({"tools": [FUNCTION]}, tool_text(arguments={"path": 4})),
+            ({"tools": [FUNCTION]}, tool_text(arguments={"path": "x", "extra": "y"})),
             ({"tools": [FUNCTION]}, "<tool_call>nonsense</tool_call>"),
             ({"tools": [CUSTOM]}, tool_text("patch", {"input": "invalid"})),
             ({"tools": [FUNCTION], "parallel_tool_calls": False}, tool_text() + tool_text()),

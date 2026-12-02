@@ -61,7 +61,11 @@ class MessagesRoute(APIRoute):
             except MessagesRequestError as exc:
                 return error_response(str(exc))
             except ContextLengthHTTPException as exc:
-                # Claude Code recognizes this wording and offers to compact the conversation.
+                # The first-party wording, which Claude Code recognizes to offer compaction.
+                if exc.tokens is not None and exc.limit is not None:
+                    return error_response(
+                        f"prompt is too long: {exc.tokens} tokens > {exc.limit} maximum"
+                    )
                 return error_response(f"prompt is too long: {exc.detail}")
             except MessageGenerationError as exc:
                 return error_response(str(exc), status=500)

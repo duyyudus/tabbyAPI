@@ -22,6 +22,7 @@ from endpoints.OAI.types.responses import (
     ToolResult,
     UnsupportedTool,
 )
+from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 
 
 class ResponseRequestError(ValueError):
@@ -192,6 +193,9 @@ class ToolAdapter:
             self.required = choice.mode == "required"
         if self.required and not self.allowed:
             raise ResponseRequestError("tool_choice requires at least one tool", "tool_choice")
+        # Formats that write argument values as bare text need the declared types,
+        # or a string such as "true" or '{"a": 1}' comes back as a bool or an object.
+        self.param_types = param_types_from_tools(self.chat_tools)
         self.chat_tools = [t for t in self.chat_tools if t["function"]["name"] in self.allowed]
 
     def _register_tool(self, tool, name, namespace_description=""):

@@ -261,7 +261,9 @@ class ResponsesAccumulator:
                 parsed = None
                 if channel == TOOL:
                     try:
-                        parsed = parse_toolcalls(text, self.tool_format, strict=True)
+                        parsed = parse_toolcalls(
+                            text, self.tool_format, self.tools.param_types, strict=True
+                        )
                     except Exception as exc:
                         raise InvalidModelOutput(
                             "The model produced an unparseable tool call"
