@@ -4,7 +4,7 @@ import io
 import re
 
 from fastapi import HTTPException
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from common.networking import (
     handle_request_error,
@@ -16,10 +16,11 @@ async def get_image(url: str) -> Image:
     if url.startswith("data:image"):
         # Handle base64 image
         match = re.match(r"^data:image\/[a-zA-Z0-9]+;base64,(.*)$", url)
-        if match:
-            base64_image = match.group(1)
-            bytes_image = base64.b64decode(base64_image)
-        else:
+        try:
+            bytes_image = base64.b64decode(match.group(1)) if match else None
+        except ValueError:
+            bytes_image = None
+        if bytes_image is None:
             error_message = handle_request_error(
                 "Failed to read base64 image input.",
                 exc_info=False,
@@ -49,4 +50,14 @@ async def get_image(url: str) -> Image:
 
                     raise HTTPException(400, error_message)
 
-    return Image.open(io.BytesIO(bytes_image))
+    try:
+        return Image.open(io.BytesIO(bytes_image))
+    except OSError as exc:
+        # PIL names the buffer object in the message, which says nothing to a client
+        reason = "not a supported image format" if isinstance(exc, UnidentifiedImageError) else exc
+        error_message = handle_request_error(
+            f"Failed to read image input: {reason}",
+            exc_info=False,
+        ).error.message
+
+        raise HTTPException(400, error_message) from exc

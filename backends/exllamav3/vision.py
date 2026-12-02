@@ -1,12 +1,17 @@
 """Vision utilities for ExLlamaV3."""
 
+import math
 from collections import OrderedDict
 from hashlib import blake2b
 from typing import TYPE_CHECKING, Iterable, Optional
 
+from fastapi import HTTPException
+from PIL import Image
+
 from common.optional_dependencies import dependencies
 from common.image_util import get_image
 from common.logger import xlogger
+from common.networking import handle_request_error
 
 # Since this is used outside the Exl3 backend, the dependency
 # may be optional
@@ -17,6 +22,53 @@ if TYPE_CHECKING:
     from backends.exllamav3.model import ExllamaV3Container
 
 DEFAULT_CACHE_MB = 1024
+
+# Vision preprocessors reject some images by shape alone: Qwen2.5-VL, Qwen3-VL and
+# GLM-4V raise for a side shorter than their patch size times merge size (28 or
+# 32 px) or for an aspect ratio beyond 200:1. Clients keep images in their history,
+# so such an image (an icon, a thin rule) would fail every later request of the
+# conversation. It is brought into range instead; a model's own resize enlarges a
+# small image to its minimum pixel count anyway.
+MIN_IMAGE_SIDE = 64
+MAX_IMAGE_ASPECT = 100
+
+
+def fit_image(image: Image.Image) -> Image.Image:
+    """
+    The image, padded and enlarged as needed for every vision preprocessor to accept
+    it. An image that needs neither is returned unchanged.
+    """
+
+    width, height = image.size
+    short, long = min(width, height), max(width, height)
+    if short >= MIN_IMAGE_SIDE and long <= short * MAX_IMAGE_ASPECT:
+        return image
+
+    if image.mode != "RGB":
+        # Transparency onto white, as the preprocessors convert it
+        rgba = image.convert("RGBA")
+        image = Image.new("RGB", rgba.size, "white")
+        image.paste(rgba, (0, 0), rgba)
+
+    if long > short * MAX_IMAGE_ASPECT:
+        # Widen the short side with white margins, the image centred
+        short = math.ceil(long / MAX_IMAGE_ASPECT)
+        size = (long, short) if width >= height else (short, long)
+        canvas = Image.new("RGB", size, "white")
+        canvas.paste(image, ((size[0] - width) // 2, (size[1] - height) // 2))
+        image, (width, height) = canvas, size
+
+    if short < MIN_IMAGE_SIDE:
+        # Nearest neighbour keeps a few pixels' colours and edges exact; the
+        # model's own resize, which follows, does the smoothing
+        scale = MIN_IMAGE_SIDE / short
+        size = (
+            max(MIN_IMAGE_SIDE, round(width * scale)),
+            max(MIN_IMAGE_SIDE, round(height * scale)),
+        )
+        image = image.resize(size, Image.Resampling.NEAREST)
+
+    return image
 
 
 def image_key(url: str) -> bytes:
@@ -132,11 +184,20 @@ async def get_image_embedding_exl3(
         return embedding, True
 
     image = await get_image(url)
-    embedding = container.vision_model.get_image_embeddings(
-        tokenizer=container.tokenizer,
-        image=image,
-        text_alias=None,
-    )
+    try:
+        embedding = container.vision_model.get_image_embeddings(
+            tokenizer=container.tokenizer,
+            image=fit_image(image),
+            text_alias=None,
+        )
+    except (ValueError, OSError) as exc:
+        # An image the vision model cannot take (truncated data, a shape its
+        # preprocessor refuses) is a fault of the request, not of the server
+        error_message = handle_request_error(
+            f"The image could not be processed by the vision model: {exc}",
+            exc_info=False,
+        ).error.message
+        raise HTTPException(400, error_message) from exc
 
     cached = image_embedding_cache.put(key, url, embedding, protected)
     size = embedding_nbytes(embedding)
