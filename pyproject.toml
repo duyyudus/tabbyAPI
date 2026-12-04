@@ -28,7 +28,10 @@ dependencies = [
     "tokenizers >= 0.21.0",
     "numpy",
     "aiofiles",
-    "aiohttp",
+    # From 3.14.1 the connector sends every host but a canonical IP literal
+    # through the resolver (aio-libs/aiohttp#12827), where the image fetch
+    # checks the addresses it connects to
+    "aiohttp >= 3.14.1",
     "async_lru",
     "huggingface_hub",
     "psutil",

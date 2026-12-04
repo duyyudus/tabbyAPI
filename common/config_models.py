@@ -75,6 +75,14 @@ class NetworkConfig(BaseConfigModel):
             "Disable fetching external content in response to requests,such as images from URLs."
         ),
     )
+    allow_private_fetch_requests: Optional[bool] = Field(
+        False,
+        description=(
+            "Allow fetching images from loopback, private and link-local addresses\n"
+            "(localhost, your LAN, cloud metadata services). Off by default, so a client\n"
+            "can't get the server to call services only it can reach."
+        ),
+    )
     auto_mode_review: Optional[bool] = Field(
         True,
         description=(

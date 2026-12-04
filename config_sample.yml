@@ -33,6 +33,11 @@ network:
   # Disable fetching external content in response to requests,such as images from URLs.
   disable_fetch_requests: false
 
+  # Allow fetching images from loopback, private and link-local addresses
+  # (localhost, your LAN, cloud metadata services). Off by default, so a client
+  # can't get the server to call services only it can reach.
+  allow_private_fetch_requests: false
+
   # Review tool calls for Claude Code's auto mode on the Anthropic Messages
   # endpoint (default: True). In auto mode, Claude Code asks the server to judge
   # each tool call before it runs and refuses calls that need the check when no
