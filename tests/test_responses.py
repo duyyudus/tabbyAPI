@@ -29,6 +29,8 @@ from endpoints.OAI.utils.responses_input import (
 )
 from endpoints.OAI.utils import responses_input
 from endpoints.OAI.utils.stream_parser import CONTENT, TOOL, REASONING
+from common.templating import PromptTemplate
+from test_chat_tool_choice import TEMPLATE, server_overrides
 
 
 FUNCTION = {
@@ -479,7 +481,9 @@ class InputTests(unittest.TestCase):
             adapt_request(ResponsesRequest(input="x", tools=[{"type": "evil\n12:00 ERROR"}]))
         self.assertNotIn("\n", log.warning.call_args.args[1]["types"])
 
-    def test_images_rejected_on_text_model(self):
+    def test_images_reach_the_template_on_any_model(self):
+        # On a text model the template gets a note in the image's place (see
+        # EndpointTests), as the client keeps images in its history
         data = ResponsesRequest(
             input=[
                 {
@@ -490,10 +494,9 @@ class InputTests(unittest.TestCase):
                 }
             ]
         )
-        with self.assertRaises(ResponseRequestError):
-            adapt_request(data)
-        chat, _ = adapt_request(data, vision=True)
-        self.assertEqual(chat.messages[0].content[0].type, "image_url")
+        for vision in (False, True):
+            chat, _ = adapt_request(data, vision=vision)
+            self.assertEqual(chat.messages[0].content[0].type, "image_url")
 
     def test_schema_and_grammar_preflight(self):
         for tool in [
@@ -593,7 +596,47 @@ class InputTests(unittest.TestCase):
         )
         chat, tools = adapt_request(data)
         self.assertEqual(tools.allowed, {"workspace.read"})
-        self.assertEqual([tool.function.name for tool in chat.tools], ["workspace.read"])
+        # Every tool stays in the prompt; the instruction asks for the choice
+        self.assertEqual(
+            [tool.function.name for tool in chat.tools], ["workspace.read", "workspace.patch"]
+        )
+        self.assertEqual(tools.instruction, "Call the workspace.read tool in this response.")
+
+    def test_every_tool_stays_and_each_choice_has_its_instruction(self):
+        for choice, instruction in (
+            ("auto", None),
+            ("none", "Do not call any tools in this response; reply with text only."),
+            ("required", "Call one of the available tools in this response."),
+            ({"type": "function", "name": "read"}, "Call the read tool in this response."),
+            (
+                {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read"}],
+                },
+                "Of the available tools, only call read in this response, if any.",
+            ),
+            (
+                {
+                    "type": "allowed_tools",
+                    "mode": "required",
+                    "tools": [
+                        {"type": "function", "name": "read"},
+                        {"type": "function", "name": "edit"},
+                    ],
+                },
+                "Call one of these tools in this response: edit, read.",
+            ),
+        ):
+            with self.subTest(choice=choice):
+                data = ResponsesRequest(
+                    input="x", tools=[FUNCTION, EDIT, CUSTOM], tool_choice=choice
+                )
+                chat, tools = adapt_request(data)
+                self.assertEqual([t.function.name for t in chat.tools], ["read", "edit", "patch"])
+                self.assertEqual(tools.instruction, instruction)
+                # Nothing is added to the conversation here: apply_chat_template places it
+                self.assertEqual([m.role for m in chat.messages], ["user"])
 
     def test_namespace_name_collisions_rejected(self):
         for declared in [
@@ -833,7 +876,6 @@ class AccumulatorTests(unittest.TestCase):
             ({"tools": [FUNCTION]}, tool_text(arguments={"path": "x", "extra": "y"})),
             ({"tools": [FUNCTION]}, "<tool_call>nonsense</tool_call>"),
             ({"tools": [CUSTOM]}, tool_text("patch", {"input": "invalid"})),
-            ({"tools": [FUNCTION], "parallel_tool_calls": False}, tool_text() + tool_text()),
             ({"tools": [FUNCTION], "tool_choice": "none"}, tool_text()),
         ]:
             acc = self.make(**options)
@@ -841,6 +883,129 @@ class AccumulatorTests(unittest.TestCase):
             with self.assertRaises((InvalidModelOutput, ValueError)):
                 acc.finish(finish())
             self.assertFalse(acc.response.output)
+
+    def call_names(self, acc):
+        return [
+            (i.name, json.loads(i.arguments))
+            for i in acc.response.output
+            if i.type == "function_call"
+        ]
+
+    def test_parallel_false_keeps_the_first_call(self):
+        acc = self.make(tools=[FUNCTION], parallel_tool_calls=False)
+        acc.consume(
+            packet(
+                [(TOOL, tool_text(arguments={"path": "a"}) + tool_text(arguments={"path": "b"}))]
+            )
+        )
+        acc.finish(finish())
+        self.assertEqual(acc.response.status, "completed")
+        self.assertEqual(self.call_names(acc), [("read", {"path": "a"})])
+
+    def test_parallel_false_keeps_a_valid_first_call_before_an_unclosed_one(self):
+        unclosed = "\n<tool_call>\n<function=edit>\n<parameter=path>\na"
+        acc = self.make(tools=[FUNCTION, EDIT], parallel_tool_calls=False)
+        acc.consume(packet([(TOOL, tool_text() + unclosed)]))
+        acc.finish(finish())
+        self.assertEqual(self.call_names(acc), [("read", {"path": "x"})])
+        # With parallel calls the unclosed one would go out, so the response fails
+        acc = self.make(tools=[FUNCTION, EDIT])
+        acc.consume(packet([(TOOL, tool_text() + unclosed)]))
+        with self.assertRaisesRegex(InvalidModelOutput, "unparseable"):
+            acc.finish(finish())
+        self.assertFalse(acc.response.output)
+        # A token-limit stop still releases no call
+        acc = self.make(tools=[FUNCTION, EDIT], parallel_tool_calls=False)
+        acc.consume(packet([(TOOL, tool_text() + unclosed)]))
+        acc.finish(finish(finish_reason="length"))
+        self.assertEqual(self.call_names(acc), [])
+
+    def test_parallel_false_keeps_the_first_call_of_an_open_group(self):
+        # Formats that write every call in one group, stopped inside the second
+        for tool_format, text in (
+            (
+                "minimax_m2",
+                '<minimax:tool_call>\n<invoke name="read">\n<parameter name="path">x</parameter>\n'
+                '</invoke>\n<invoke name="edit">\n<parameter name="path">a',
+            ),
+            (
+                "deepseek_v4",
+                '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="read">\n<｜DSML｜parameter name="path" '
+                'string="true">x</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name="edit">\n'
+                '<｜DSML｜parameter name="path" string="true">a',
+            ),
+        ):
+            with self.subTest(tool_format=tool_format):
+                acc = self.make(tools=[FUNCTION, EDIT], parallel_tool_calls=False)
+                acc.consume(
+                    {"events": [(TOOL, text)], "generation": {}, "tool_format": tool_format}
+                )
+                acc.finish(finish())
+                self.assertEqual(self.call_names(acc), [("read", {"path": "x"})])
+
+    def test_calls_to_tools_the_choice_leaves_out_are_dropped(self):
+        # With every tool in the prompt, a model often adds the call the
+        # question suggests; only the chosen ones go out
+        edit = tool_text("edit", {"path": "a", "edits": []})
+        for choice, text in (
+            ({"type": "function", "name": "read"}, edit + tool_text()),
+            (
+                {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read"}],
+                },
+                tool_text() + edit,
+            ),
+        ):
+            with self.subTest(choice=choice):
+                acc = self.make(tools=[FUNCTION, EDIT], tool_choice=choice)
+                acc.consume(packet([(TOOL, text)]))
+                acc.finish(finish())
+                self.assertEqual(self.call_names(acc), [("read", {"path": "x"})])
+        for choice, expected in (
+            (
+                {"type": "function", "name": "read"},
+                "tool_choice named read, but the model called edit",
+            ),
+            (
+                {
+                    "type": "allowed_tools",
+                    "mode": "auto",
+                    "tools": [{"type": "function", "name": "read"}],
+                },
+                "tool_choice allows only read, but the model called edit",
+            ),
+            ("none", "tool_choice none, but the model called edit"),
+        ):
+            with self.subTest(choice=choice):
+                acc = self.make(tools=[FUNCTION, EDIT], tool_choice=choice)
+                acc.consume(packet([(TOOL, edit)]))
+                with self.assertRaisesRegex(InvalidModelOutput, expected):
+                    acc.finish(finish())
+                self.assertFalse(acc.response.output)
+
+    def test_malformed_call_left_out_doesnt_fail_the_response(self):
+        # Hermes arguments must be an object; the call to edit is never run
+        data = ResponsesRequest(
+            input="x", tools=[FUNCTION, EDIT], tool_choice={"type": "function", "name": "read"}
+        )
+        _, tools = adapt_request(data)
+        acc = ResponsesAccumulator(data, tools, "test-model")
+        text = (
+            '<tool_call>{"name": "edit", "arguments": []}</tool_call>'
+            '<tool_call>{"name": "read", "arguments": {"path": "x"}}</tool_call>'
+        )
+        acc.consume({"events": [(TOOL, text)], "generation": {}, "tool_format": "hermes"})
+        acc.finish(finish())
+        self.assertEqual(self.call_names(acc), [("read", {"path": "x"})])
+        # One that would go out still fails
+        data = ResponsesRequest(input="x", tools=[FUNCTION, EDIT])
+        _, tools = adapt_request(data)
+        acc = ResponsesAccumulator(data, tools, "test-model")
+        acc.consume({"events": [(TOOL, text)], "generation": {}, "tool_format": "hermes"})
+        with self.assertRaisesRegex(InvalidModelOutput, "unparseable"):
+            acc.finish(finish())
 
     def test_required_and_named_selection(self):
         acc = self.make(tools=[FUNCTION], tool_choice={"type": "function", "name": "read"})
@@ -988,6 +1153,104 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose()
         self.patcher.stop()
         self.context_patch.stop()
+
+    def capture(self):
+        """The prompts and params generation gets."""
+
+        seen = []
+        generate = self.container.stream_generate
+
+        def capture(request_id, prompt, params, *args, **kwargs):
+            seen.append((prompt, params))
+            return generate(request_id, prompt, params, *args, **kwargs)
+
+        self.container.stream_generate = capture
+        return seen
+
+    async def test_instruction_follows_the_conversation(self):
+        # Every tool stays in the prompt and the instruction comes after the
+        # conversation, so the prompt before it, and its cache, stay the same
+        # whatever the choice
+        self.container.prompt_template = PromptTemplate("test", TEMPLATE)
+        seen = self.capture()
+        history = [
+            {"role": "user", "content": "read x"},
+            {
+                "type": "function_call",
+                "call_id": "c1",
+                "name": "read",
+                "arguments": '{"path": "x"}',
+            },
+            {"type": "function_call_output", "call_id": "c1", "output": "X"},
+        ]
+        choices = (
+            ("auto", None),
+            ("none", "Do not call any tools in this response; reply with text only."),
+            ("required", "Call one of the available tools in this response."),
+            ({"type": "function", "name": "edit"}, "Call the edit tool in this response."),
+        )
+        for choice, _ in choices:
+            self.container.chunks = [{"text": "hello"}, finish()]
+            response = await self.client.post(
+                "/v1/responses",
+                json={"input": history, "tools": [FUNCTION, EDIT], "tool_choice": choice},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+        base = seen[0][0].removesuffix("<|assistant|>")
+        self.assertTrue(base.startswith("<tools>read;edit;</tools>"))
+        for (prompt, _), (choice, instruction) in zip(seen[1:], choices[1:]):
+            with self.subTest(choice=choice):
+                self.assertEqual(prompt, f"{base}<|user|>{instruction}<|end|><|assistant|>")
+
+    async def test_forced_choice_drops_default_text_constraints(self):
+        seen = self.capture()
+        defaults = {"regex_pattern": {"override": "done", "force": False}}
+        forced = {"regex_pattern": {"override": "done", "force": True}}
+        for overrides, choice in ((defaults, "required"), (defaults, "auto"), (forced, "required")):
+            self.container.chunks = [{"text": tool_text()}, finish()]
+            with server_overrides(overrides):
+                response = await self.client.post(
+                    "/v1/responses", json={"input": "x", "tools": [FUNCTION], "tool_choice": choice}
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+        # A constraint the server forces stays, as in chat completions
+        self.assertEqual([params.regex_pattern for _, params in seen], [None, "done", "done"])
+
+    async def test_none_without_a_parser_sends_no_tools(self):
+        # Nothing would parse a call the model writes despite the instruction,
+        # so the tools stay out of the prompt, and the instruction with them
+        self.container.prompt_template = PromptTemplate("test", TEMPLATE)
+        self.container.tool_format = None
+        seen = self.capture()
+        response = await self.client.post(
+            "/v1/responses", json={"input": "x", "tools": [FUNCTION], "tool_choice": "none"}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        prompt, params = seen[0]
+        self.assertIsNone(params.tools)
+        self.assertNotIn("<tools>", prompt)
+        self.assertNotIn("Do not call any tools", prompt)
+        # A tool the model may call still needs a parser
+        response = await self.client.post("/v1/responses", json={"input": "x", "tools": [FUNCTION]})
+        self.assertEqual(response.status_code, 400)
+
+    async def test_image_on_a_text_model_gets_a_note(self):
+        seen = self.capture()
+        image = {"type": "input_image", "image_url": "data:image/png;base64,eA=="}
+        response = await self.client.post(
+            "/v1/responses",
+            json={
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "What is it?"}, image],
+                    }
+                ]
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "completed")
+        self.assertIn("[Image omitted: this model cannot view images]", seen[0][0])
 
     async def test_json_and_sse_agree(self):
         response = await self.client.post("/v1/responses", json={"input": "hi"})
@@ -1300,7 +1563,8 @@ class AdditionalContractTests(unittest.IsolatedAsyncioTestCase):
         )
         chat, tools = adapt_request(data)
         self.assertEqual(tools.allowed, {"read"})
-        self.assertEqual(len(chat.tools), 1)
+        # The tool list stays as sent, which is what allowed_tools is for
+        self.assertEqual(len(chat.tools), 2)
         self.assertFalse(data.tools[1].strict)
 
     def test_unknown_strict_constraints_rejected(self):

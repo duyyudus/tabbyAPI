@@ -12,7 +12,7 @@ from common.errors import ContextLengthHTTPException
 from common.networking import DisconnectHandler, get_sse_ping_interval
 from common.tabby_config import config
 from endpoints.OAI.types.responses import ResponsesRequest, ResponseObject
-from endpoints.OAI.utils.chat_completion import apply_chat_template
+from endpoints.OAI.utils.chat_completion import apply_chat_template, release_text_constraints
 from endpoints.OAI.utils.common_ import load_inline_model
 from endpoints.OAI.utils.responses import (
     collect_response,
@@ -20,7 +20,7 @@ from endpoints.OAI.utils.responses import (
     stream_response,
 )
 from endpoints.OAI.utils.responses_input import ResponseRequestError, adapt_request
-from endpoints.OAI.utils.tools import is_supported_format
+from endpoints.OAI.utils.tools import has_tool_parser
 
 
 def param_path(location, body):
@@ -130,11 +130,19 @@ async def responses_request(request: Request, data: ResponsesRequest):
     if container.prompt_template is None:
         raise ResponseRequestError("The loaded model requires a chat template")
     params, tools = adapt_request(data, vision=container.use_vision)
-    if tools.allowed and not (
-        container.harmony or container.muse_glimmer or is_supported_format(container.tool_format)
-    ):
-        raise ResponseRequestError("Configure a supported tool_format for this model", "tools")
-    prompt, embeddings = await apply_chat_template(params)
+    # A forced call must not meet a text grammar from the sampler defaults
+    release_text_constraints(params, forced=tools.required)
+    instruction = tools.instruction
+    if not has_tool_parser(container):
+        if tools.allowed:
+            raise ResponseRequestError("Configure a supported tool_format for this model", "tools")
+        # No tool may be called, and nothing would parse a call the model writes
+        # anyway: the prompt goes without the tools, and the instruction about them
+        params.tools = None
+        instruction = None
+    # tool_choice's instruction goes after the conversation, where the template
+    # keeps the history as it was
+    prompt, embeddings = await apply_chat_template(params, instruction)
     model.check_context_length(prompt, params, embeddings)
     disconnect = DisconnectHandler(request, "responses")
     try:

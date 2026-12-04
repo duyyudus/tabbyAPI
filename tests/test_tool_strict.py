@@ -4,7 +4,7 @@ splitting a run of calls into calls parsed alone."""
 import json
 import unittest
 
-from endpoints.OAI.utils.tools import parse_toolcalls, split_toolcalls
+from endpoints.OAI.utils.tools import parse_tool_run, parse_toolcalls, split_toolcalls
 
 
 def hermes_call(body):
@@ -207,12 +207,49 @@ class SplitTests(unittest.TestCase):
                     [("Read", {"path": "a"}), ("Write", {"path": "b"})],
                 )
 
-    def test_text_outside_the_calls_is_not_split(self):
+    def test_text_outside_the_calls_is_a_piece_of_its_own(self):
+        # An unclosed call after complete ones, say: it fails to parse alone,
+        # and the calls before it still parse
         for tool_format, text in TWO_CALLS.items():
             with self.subTest(tool_format=tool_format):
-                self.assertIsNone(split_toolcalls(text + " and more", tool_format))
+                parts = split_toolcalls(text + " and more", tool_format)
+                self.assertEqual(len(parts), 3)
+                self.assertEqual(parts[2].strip(), "and more")
+                self.assertEqual(len(self.calls(parts[0], tool_format)), 1)
+                with self.assertRaises(ValueError):
+                    parse_toolcalls(parts[2], tool_format, strict=True)
         # Nor are formats it doesn't tell calls apart in
         self.assertIsNone(split_toolcalls(olmo3_block('Read(path="a")'), "olmo3"))
+
+
+# The tag that closes each format's second call
+CALL_ENDS = {
+    "hermes": "</tool_call>",
+    "glm4_5": "</tool_call>",
+    "qwen3_coder": "</tool_call>",
+    "gemma4": "<tool_call|>",
+    "deepseek_v4": "</｜DSML｜invoke>",
+    "deepseek_v41": "</｜DSML｜ invoke>",
+    "kimi": "<|tool_call_end|>",
+    "minimax_m2": "</invoke>",
+    "hy3": "</tool_call:opensource>",
+}
+
+
+class OpenRunTests(unittest.TestCase):
+    """A run stopped inside its second call: the first still parses alone."""
+
+    def test_complete_call_before_an_unfinished_one(self):
+        for tool_format, text in TWO_CALLS.items():
+            with self.subTest(tool_format=tool_format):
+                # Unfinished second call, and in group formats the group left open
+                cut = text[: text.rindex(CALL_ENDS[tool_format])]
+                with self.assertRaises(ValueError):
+                    parse_toolcalls(cut, tool_format, strict=True)
+                calls = parse_tool_run(cut, tool_format)
+                self.assertEqual(calls[0].function.name, "Read")
+                self.assertEqual(json.loads(calls[0].function.arguments), {"path": "a"})
+                self.assertEqual([type(c).__name__ for c in calls], ["ToolCall", "UnparsedCall"])
 
 
 class DeepSeekStrictTests(unittest.TestCase):

@@ -23,6 +23,7 @@ from endpoints.OAI.types.responses import (
     UnsupportedTool,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
+from endpoints.OAI.utils.tools import UnparsedCall, call_names
 
 
 class ResponseRequestError(ValueError):
@@ -193,10 +194,98 @@ class ToolAdapter:
             self.required = choice.mode == "required"
         if self.required and not self.allowed:
             raise ResponseRequestError("tool_choice requires at least one tool", "tool_choice")
+        self.named = choice.name if isinstance(choice, NamedToolChoice) else None
+        # Every tool stays in the prompt whatever tool_choice says: tools render first,
+        # so dropping some would change the prompt from its start and lose its cache
+        # (keeping the list stable is what allowed_tools is for). tool_choice is applied
+        # by a one-turn instruction, which apply_chat_template places after the
+        # conversation, and by the checks on the output (chosen_calls)
+        self.instruction = self._instruction()
         # Formats that write argument values as bare text need the declared types,
         # or a string such as "true" or '{"a": 1}' comes back as a bool or an object.
         self.param_types = param_types_from_tools(self.chat_tools)
-        self.chat_tools = [t for t in self.chat_tools if t["function"]["name"] in self.allowed]
+
+    def _instruction(self):
+        """The instruction for tool_choice, worded as in chat completions; None for auto."""
+
+        if not self.tools:
+            return None
+        if not self.allowed:
+            return "Do not call any tools in this response; reply with text only."
+        if self.allowed == set(self.tools):
+            return "Call one of the available tools in this response." if self.required else None
+        names = sorted(self.allowed)
+        if self.required:
+            if len(names) == 1:
+                return f"Call the {names[0]} tool in this response."
+            return f"Call one of these tools in this response: {', '.join(names)}."
+        if len(names) == 1:
+            return f"Of the available tools, only call {names[0]} in this response, if any."
+        return (
+            "Of the available tools, only call these in this response, if any: "
+            + ", ".join(names)
+            + "."
+        )
+
+    def choice_text(self):
+        names = ", ".join(sorted(self.allowed))
+        if not self.allowed:
+            return "none"
+        if self.named:
+            return f"named {self.named}"
+        if self.required:
+            return f"required one of {names}"
+        return f"allows only {names}"
+
+    def chosen_calls(self, calls):
+        """
+        The calls that go out, in order: those to the tools tool_choice allows (every
+        declared tool, unless it names some or none). As in chat completions and the
+        Messages API, calls to other tools are dropped when an allowed one is made, so
+        the client never gets a call it didn't allow, and a reply whose calls are all to
+        other tools fails: the instruction makes the choice likely, not certain. With
+        parallel_tool_calls false only the first call goes out.
+
+        A call that failed strict parsing (UnparsedCall) fails the reply if it would go
+        out, or if what it calls can't be told; one left out is dropped like the others.
+        """
+
+        kept = [call for call in calls if self._allows(call)]
+        if calls and not kept:
+            names = ", ".join(name for call in calls for name in call_names(call))
+            if self.allowed == set(self.tools) and not self.required:
+                raise InvalidModelOutput(f"The model called an unavailable tool: {names}")
+            raise InvalidModelOutput(
+                f"tool_choice {self.choice_text()}, but the model called {names}"
+            )
+        if len(kept) < len(calls):
+            dropped = [
+                name
+                for call in calls
+                if not any(call is k for k in kept)
+                for name in call_names(call)
+            ]
+            xlogger.warning(
+                f"Dropping the calls to {', '.join(dropped)}, as tool_choice " + self.choice_text()
+            )
+        if self.required and not kept:
+            raise InvalidModelOutput("The model did not produce the required tool call")
+        if not self.parallel and len(kept) > 1:
+            xlogger.warning(
+                f"Keeping the first of {len(kept)} tool calls, as parallel_tool_calls is false"
+            )
+            kept = kept[:1]
+        for call in kept:
+            if isinstance(call, UnparsedCall):
+                raise InvalidModelOutput(
+                    "The model produced an unparseable tool call"
+                ) from call.error
+        return kept
+
+    def _allows(self, call):
+        names = call_names(call)
+        # A malformed call that names no tool might be one the choice allows
+        return not names or any(name in self.allowed for name in names)
 
     def _register_tool(self, tool, name, namespace_description=""):
         if name in self.tools:
@@ -270,18 +359,12 @@ class ToolAdapter:
         return choice.name
 
     def validate_calls(self, calls):
-        if self.required and not calls:
-            raise InvalidModelOutput("The model did not produce the required tool call")
+        """Raise if a call that goes out (chosen_calls) is invalid."""
+
         if len({call.id for call in calls}) != len(calls):
             raise InvalidModelOutput("The model generated duplicate tool call IDs")
-        if not self.parallel and len(calls) > 1:
-            raise InvalidModelOutput(
-                "The model generated multiple calls with parallel_tool_calls:false"
-            )
         for call in calls:
             name = call.function.name
-            if name not in self.allowed:
-                raise InvalidModelOutput(f"The model called an unavailable tool: {name}")
             try:
                 args = json.loads(call.function.arguments)
                 if not isinstance(args, dict):
@@ -322,9 +405,10 @@ def convert_content(content, vision):
         if part.type in {"input_text", "output_text"}:
             parts.append({"type": "text", "text": part.text})
         else:
-            if not vision:
-                raise ResponseRequestError("The loaded model does not support images", "input")
-            if not part.image_url.startswith(("https://", "http://", "data:image/")):
+            # Without vision the template gets a note in the image's place, as in chat
+            # completions and the Messages API: the client keeps images in its history,
+            # so rejecting one would fail every later turn
+            if vision and not part.image_url.startswith(("https://", "http://", "data:image/")):
                 raise ResponseRequestError("Images require HTTP(S) or image data URLs", "input")
             parts.append({"type": "image_url", "image_url": {"url": part.image_url}})
     return parts
@@ -448,7 +532,7 @@ def adapt_request(data, vision=False):
         schema_validator(schema)
     if schema is not None and not schema:
         schema = {"allOf": [{}]}
-    if schema is not None and tools.chat_tools:
+    if schema is not None and tools.allowed:
         raise ResponseRequestError(
             "Combining structured text and tools is unsupported", "text.format"
         )
@@ -470,12 +554,4 @@ def adapt_request(data, vision=False):
         verbosity=data.text.verbosity,
         **params,
     )
-    if tools.required:
-        names = ", ".join(sorted(tools.allowed))
-        chat.messages.insert(
-            0,
-            type(chat.messages[0])(
-                role="system", content=f"You must call one of these tools this turn: {names}."
-            ),
-        )
     return chat, tools

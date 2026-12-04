@@ -7,12 +7,11 @@ from uuid import uuid4
 import anyio
 
 from common.logger import xlogger
-from endpoints.Anthropic.utils.messages_input import UnparsedCall
 from endpoints.Anthropic.utils.signature import reasoning_signature
 from endpoints.OAI.utils.chat_completion import _resolve_start_in_reasoning, iter_generation_events
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
-from endpoints.OAI.utils.tools import parse_toolcalls, split_toolcalls
+from endpoints.OAI.utils.tools import parse_tool_run
 
 
 CANCELLED = "Generation was cancelled before it finished"
@@ -176,30 +175,12 @@ class MessagesAccumulator:
         return self.replay([(channel, text, []) for channel, text in self.segments])
 
     def parse_calls(self, text):
-        """
-        The calls in a run of tool text, parsed strictly. If the run fails as a
-        whole, its calls are parsed one by one where the format tells them apart,
-        and those that fail stand in as UnparsedCall: they fail the reply only if
-        they would go out, so a malformed call the tool choice leaves out can't
-        fail a valid one.
-        """
+        """The calls in a run of tool text (parse_tool_run)."""
 
-        tool_format, param_types = self.tool_format, self.tools.param_types
         try:
-            return parse_toolcalls(text, tool_format, param_types, strict=True)
+            return parse_tool_run(text, self.tool_format, self.tools.param_types)
         except Exception as exc:
-            error = exc
-        calls = []
-        for call_text in split_toolcalls(text, tool_format) or []:
-            try:
-                calls += parse_toolcalls(call_text, tool_format, param_types, strict=True)
-            except Exception as exc:
-                names = [c.function.name for c in parse_toolcalls(call_text, tool_format)]
-                calls.append(UnparsedCall(names, exc))
-        if not any(isinstance(call, UnparsedCall) for call in calls):
-            # No single call to put the failure on
-            raise InvalidModelOutput(f"The model produced an invalid tool call: {error}") from error
-        return calls
+            raise InvalidModelOutput(f"The model produced an invalid tool call: {exc}") from exc
 
     def finish(self, generation):
         if generation.get("eos_reason") == "loop_detected":

@@ -341,38 +341,114 @@ def _count(marker, text: str) -> int:
     return len(marker.findall(text)) if isinstance(marker, re.Pattern) else text.count(marker)
 
 
+def _pieces(pattern: re.Pattern, text: str) -> list:
+    """
+    text as (is_match, piece) in order: the matches of pattern, and the text
+    between and around them that isn't blank.
+    """
+
+    pieces, at = [], 0
+    for match in pattern.finditer(text):
+        if text[at : match.start()].strip():
+            pieces.append((False, text[at : match.start()]))
+        pieces.append((True, match.group(0)))
+        at = match.end()
+    if text[at:].strip():
+        pieces.append((False, text[at:]))
+    return pieces
+
+
 def split_toolcalls(tool_calls_str: str, tool_format: str) -> Optional[List[str]]:
     """
-    The calls in a run of tool call text, each as a text the format's parser
-    reads alone, so that a malformed call can be told from the others. None
-    for a format whose calls aren't told apart here, or when text other than
-    whitespace lies outside the calls.
+    The pieces of a run of tool call text, in order, so that a malformed call
+    can be told from the others: each call as a text the format's parser
+    reads alone, and any other text between or after the calls (an unclosed
+    call, say) as a piece of its own, which fails to parse. None for a format
+    whose calls aren't told apart here.
     """
 
     parser = _get_parser(tool_format)
     if parser not in _ONE_CALL_WRAPPERS and parser not in _CALL_TAGS:
         return None
     start, end = parser.TOOLCALL_START, parser.TOOLCALL_END
-    wrapper = re.compile(re.escape(start) + "(.*?)" + re.escape(end), re.DOTALL)
-    if wrapper.sub("", tool_calls_str).strip():
-        return None
+    wrapper = re.compile(re.escape(start) + ".*?" + re.escape(end), re.DOTALL)
 
-    calls = []
-    for match in wrapper.finditer(tool_calls_str):
+    pieces = []
+    for is_wrapper, text in _pieces(wrapper, tool_calls_str):
         if parser in _ONE_CALL_WRAPPERS:
-            calls.append(match.group(0))
+            pieces.append(text)
+            continue
+        if is_wrapper:
+            inner_text = text[len(start) : -len(end)]
+        elif text.lstrip().startswith(start):
+            # A group left open (stopped inside it): its complete calls are
+            # calls all the same, and what follows them a piece of its own
+            inner_text = text.lstrip()[len(start) :]
+        else:
+            pieces.append(text)
             continue
         opening, closing = _CALL_TAGS[parser]
         call = re.compile(f"{opening.pattern}.*?{closing.pattern}", re.DOTALL)
-        inner = match.group(1)
-        found = call.findall(inner)
-        if not found or call.sub("", inner).strip():
-            return None
-        if len(found) == 1:
-            calls.append(match.group(0))
+        inner = _pieces(call, inner_text)
+        if is_wrapper and len(inner) == 1 and inner[0][0]:
+            pieces.append(text)  # one call, as written
         else:
-            calls += [f"{start}\n{text}\n{end}" for text in found]
-    return calls or None
+            # Wrapping a piece that isn't a complete call can't complete it
+            pieces += [f"{start}\n{piece}\n{end}" for _, piece in inner] or [text]
+    return pieces or None
+
+
+@dataclass(eq=False)
+class UnparsedCall:
+    """
+    A call in a reply that failed strict parsing (parse_tool_run), standing in
+    for it while the calls that go out are chosen: the reply fails only if it
+    would go out. names are the tools a lenient parse finds it calling, if any.
+    """
+
+    names: List[str]
+    error: Exception
+
+
+def has_tool_parser(container) -> bool:
+    """Whether the calls the loaded model writes can be parsed."""
+
+    return bool(
+        container.harmony or container.muse_glimmer or is_supported_format(container.tool_format)
+    )
+
+
+def call_names(call) -> List[str]:
+    """The tools a parsed call, or an UnparsedCall, calls."""
+
+    return call.names if isinstance(call, UnparsedCall) else [call.function.name]
+
+
+def parse_tool_run(
+    tool_calls_str: str, tool_format: str, param_types: Optional[dict] = None
+) -> list:
+    """
+    The calls in a run of tool call text, parsed strictly. If the run fails as
+    a whole, its calls are parsed one by one where the format tells them apart
+    (split_toolcalls), and those that fail stand in as UnparsedCall, so a
+    malformed call that won't go out can't fail the valid ones. Raises the
+    run's error when no single call can take the blame.
+    """
+
+    try:
+        return parse_toolcalls(tool_calls_str, tool_format, param_types, strict=True)
+    except Exception as exc:
+        error = exc
+    calls = []
+    for call_text in split_toolcalls(tool_calls_str, tool_format) or []:
+        try:
+            calls += parse_toolcalls(call_text, tool_format, param_types, strict=True)
+        except Exception as exc:
+            names = [call.function.name for call in parse_toolcalls(call_text, tool_format)]
+            calls.append(UnparsedCall(names, exc))
+    if not any(isinstance(call, UnparsedCall) for call in calls):
+        raise error
+    return calls
 
 
 def _validate_complete_calls(text, parser, calls):

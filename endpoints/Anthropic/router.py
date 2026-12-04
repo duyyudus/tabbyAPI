@@ -25,7 +25,7 @@ from endpoints.Anthropic.utils.messages_input import MessagesRequestError, adapt
 from endpoints.OAI.responses_router import describe_validation_error
 from endpoints.OAI.utils.chat_completion import apply_chat_template, release_text_constraints
 from endpoints.OAI.utils.common_ import load_inline_model
-from endpoints.OAI.utils.tools import is_supported_format
+from endpoints.OAI.utils.tools import has_tool_parser
 
 ERROR_TYPES = {
     400: "invalid_request_error",
@@ -83,6 +83,19 @@ def count_prompt_tokens(prompt, embeddings):
     return len(model.container.encode_tokens(prompt, embeddings=embeddings))
 
 
+def prompt_instruction(params, tools, container):
+    """
+    The tool_choice instruction to render with. With no tool allowed on a model whose
+    calls nothing parses, the prompt goes without the tools and the instruction about
+    them: a call the model writes anyway would come back as text.
+    """
+
+    if tools.allowed or has_tool_parser(container):
+        return tools.instruction
+    params.tools = None
+    return None
+
+
 def anthropic_ping():
     return ServerSentEvent(event="ping", data='{"type": "ping"}')
 
@@ -105,12 +118,12 @@ async def messages_request(request: Request, data: MessagesRequest):
     # A forced call must not meet a text grammar from the sampler defaults
     release_text_constraints(params, forced=tools.required)
     # Tools the model may call need a parser for its call format
-    if tools.allowed and not (
-        container.harmony or container.muse_glimmer or is_supported_format(container.tool_format)
-    ):
+    if tools.allowed and not has_tool_parser(container):
         raise MessagesRequestError("tools: Configure a supported tool_format for this model")
     # tool_choice's instruction goes where the template keeps the history as it was
-    prompt, embeddings = await apply_chat_template(params, tools.instruction)
+    prompt, embeddings = await apply_chat_template(
+        params, prompt_instruction(params, tools, container)
+    )
     model.check_context_length(prompt, params, embeddings)
     input_tokens = count_prompt_tokens(prompt, embeddings)
     disconnect = DisconnectHandler(request, "messages")
@@ -153,5 +166,7 @@ async def count_tokens_request(data: CountTokensRequest):
     if container.prompt_template is None:
         raise MessagesRequestError("The loaded model requires a chat template")
     params, tools = adapt_request(data, vision=container.use_vision)
-    prompt, embeddings = await apply_chat_template(params, tools.instruction)
+    prompt, embeddings = await apply_chat_template(
+        params, prompt_instruction(params, tools, container)
+    )
     return {"input_tokens": count_prompt_tokens(prompt, embeddings)}

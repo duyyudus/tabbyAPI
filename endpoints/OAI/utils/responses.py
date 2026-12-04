@@ -24,7 +24,7 @@ from endpoints.OAI.types.responses import (
 from endpoints.OAI.utils.chat_completion import iter_generation_events, _resolve_start_in_reasoning
 from endpoints.OAI.utils.responses_input import InvalidModelOutput, schema_validator
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
-from endpoints.OAI.utils.tools import parse_toolcalls
+from endpoints.OAI.utils.tools import parse_tool_run
 
 
 CANCELLED = "Generation was cancelled before it finished"
@@ -298,21 +298,30 @@ class ResponsesAccumulator:
         # Never release a possibly truncated executable call on a token-limit stop.
         parsed_segments = []
         if not limited:
-            calls = []
             for channel, text in self.segments:
                 parsed = None
                 if channel == TOOL:
                     try:
-                        parsed = parse_toolcalls(
-                            text, self.tool_format, self.tools.param_types, strict=True
-                        )
+                        parsed = parse_tool_run(text, self.tool_format, self.tools.param_types)
                     except Exception as exc:
                         raise InvalidModelOutput(
                             "The model produced an unparseable tool call"
                         ) from exc
-                    calls.extend(parsed)
                 parsed_segments.append((channel, text, parsed))
+            # The calls that go out (chosen_calls); a call left out is never run, so
+            # only the others are validated
+            calls = self.tools.chosen_calls(
+                [call for _, _, parsed in parsed_segments for call in parsed or []]
+            )
             self.tools.validate_calls(calls)
+            parsed_segments = [
+                (
+                    channel,
+                    text,
+                    None if parsed is None else [c for c in parsed if any(c is k for k in calls)],
+                )
+                for channel, text, parsed in parsed_segments
+            ]
             fmt = self.response.text.format
             if fmt.type != "text":
                 text = "".join(

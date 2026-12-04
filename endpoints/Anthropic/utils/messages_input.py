@@ -21,6 +21,7 @@ from endpoints.Anthropic.types.messages import (
 from endpoints.Anthropic.utils.signature import signature_reasoning
 from endpoints.OAI.types.chat_completion import ChatCompletionRequest
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
+from endpoints.OAI.utils.tools import UnparsedCall, call_names
 from endpoints.OAI.utils.responses_input import (
     InvalidModelOutput,
     ResponseRequestError,
@@ -55,22 +56,6 @@ def _schema_validator(schema):
 
 def _droppable(block):
     return block.type in DROPPED_BLOCKS or block.type.endswith("_tool_result")
-
-
-class UnparsedCall:
-    """
-    A call in the reply that failed strict parsing, standing in for it while the
-    calls that go out are chosen (ToolSet.chosen_calls). names are the tools a
-    lenient parse finds it calling, if any.
-    """
-
-    def __init__(self, names, error):
-        self.names = names
-        self.error = error
-
-
-def _call_names(call):
-    return call.names if isinstance(call, UnparsedCall) else [call.function.name]
 
 
 class ToolSet:
@@ -154,7 +139,7 @@ class ToolSet:
         if self.required:
             kept = [call for call in calls if self._allows(call)]
             if calls and not kept:
-                names = ", ".join(name for call in calls for name in _call_names(call))
+                names = ", ".join(name for call in calls for name in call_names(call))
                 raise InvalidModelOutput(
                     f"tool_choice {self.choice_text()}, but the model called {names}"
                 )
@@ -163,7 +148,7 @@ class ToolSet:
                     name
                     for call in calls
                     if not any(call is k for k in kept)
-                    for name in _call_names(call)
+                    for name in call_names(call)
                 ]
                 xlogger.warning(
                     f"Dropping the calls to {', '.join(dropped)}, as tool_choice "
@@ -180,7 +165,7 @@ class ToolSet:
         return kept
 
     def _allows(self, call):
-        names = _call_names(call)
+        names = call_names(call)
         # A malformed call that names no tool might be one the choice allows
         return not names or any(name in self.allowed for name in names)
 

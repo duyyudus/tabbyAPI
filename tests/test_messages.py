@@ -503,6 +503,7 @@ async def messages_prompt(body, template=TEMPLATE, **container_fields):
 
     mc = template_container()
     mc.prompt_template = PromptTemplate("test", template)
+    mc.tool_format = "qwen3_coder"
     for name, value in container_fields.items():
         setattr(mc, name, value)
     prompts = []
@@ -533,6 +534,16 @@ class TurnInstructionTests(unittest.IsolatedAsyncioTestCase):
     message, or as a user message of its own after tool results, unless the
     template would then render the history differently or refuses that turn.
     """
+
+    async def test_no_tools_in_a_prompt_nothing_parses_calls_in(self):
+        # A model with no tool parser: with no tool allowed, the tools and the
+        # instruction about them stay out of the prompt
+        body = {"tools": [READ, WRITE], "tool_choice": {"type": "none"}}
+        prompt = await messages_prompt(body, tool_format=None)
+        self.assertNotIn("<tools>", prompt)
+        self.assertNotIn("Do not call any tools", prompt)
+        prompt = await messages_prompt(body)
+        self.assertIn("<tools>Read;Write;</tools>", prompt)
 
     async def test_it_follows_the_final_user_message(self):
         body = {"tools": [READ, WRITE], "tool_choice": {"type": "tool", "name": "Write"}}
@@ -954,6 +965,23 @@ class AccumulatorTests(unittest.TestCase):
         events = self.hermes_reply(single, good_write + bad_read)
         self.assertEqual(self.tool_uses(events), [("Write", write)])
 
+    def test_unclosed_call_after_the_one_returned_doesnt_fail_the_reply(self):
+        write = {"file_path": "a", "content": "1"}
+        good = tool_text("Write", write)
+        unclosed = "\n<tool_call>\n<function=Read>\n<parameter=path>\na"
+        single = {"type": "auto", "disable_parallel_tool_use": True}
+        data = request(tools=[READ, WRITE], tool_choice=single)
+        _, toolset = adapt_request(data)
+        events = self.run_packets(
+            MessagesAccumulator(data, toolset, "m", 1),
+            [packet([(TOOL, good + unclosed)])],
+            finish(),
+        )
+        self.assertEqual(self.tool_uses(events), [("Write", write)])
+        # With parallel calls the unclosed one would go out, so the reply fails
+        with self.assertRaisesRegex(InvalidModelOutput, "invalid tool call"):
+            self.reply({"type": "auto"}, [(TOOL, good + unclosed)])
+
     def test_malformed_call_that_would_go_out_fails(self):
         write = {"file_path": "a", "content": "1"}
         bad_read = '<tool_call>{"name": "Read", "arguments": []}</tool_call>'
@@ -1190,6 +1218,24 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
         # A constraint the server forces stays, as in chat completions
         self.assertEqual(seen, [(None, None), ("done", grammar), ("done", None)])
+
+    async def test_none_without_a_parser_sends_no_tools(self):
+        seen = []
+        generate = self.container.stream_generate
+
+        def capture(request_id, prompt, params, *args, **kwargs):
+            seen.append(params.tools)
+            return generate(request_id, prompt, params, *args, **kwargs)
+
+        self.container.stream_generate = capture
+        self.container.tool_format = None
+        body = self.body(tools=[READ], tool_choice={"type": "none"})
+        response = await self.client.post("/v1/messages", json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(seen, [None])
+        # A tool the model may call still needs a parser
+        response = await self.client.post("/v1/messages", json=self.body(tools=[READ]))
+        self.assertEqual(response.status_code, 400)
 
     async def test_auth_error_shape(self):
         app = make_app()
