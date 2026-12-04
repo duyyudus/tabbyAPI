@@ -173,6 +173,11 @@ class DisconnectHandler:
         # Intentionally strict
         del self.cleanup_tasks[key]
 
+    def has_cleanup_task(self, key) -> bool:
+        """Whether a cleanup task is still scheduled: neither finished nor run by cleanup()."""
+
+        return key in self.cleanup_tasks
+
     # Safe to call redundantly, each cleanup task must be called exactly once
     async def cleanup(self):
         self._watcher.cancel()

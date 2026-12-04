@@ -43,6 +43,7 @@ from endpoints.OAI.utils.completion import _gen_label, _parse_gen_request_id
 from endpoints.OAI.utils.stream_parser import (
     CONTENT,
     REASONING,
+    TOOL,
     ChannelStreamParser,
     GlimmerStreamParser,
     HarmonyStreamParser,
@@ -54,7 +55,13 @@ from endpoints.OAI.utils.tools import (
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.toolcall_stream import make_delta_streamer
-from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    aborted_finish,
+    aggregate_usage_stats,
+    get_timings,
+    get_usage_stats,
+    no_usage,
+)
 
 
 def _start_in_reasoning_mode(prompt: str, user_suffix_len: int = 0) -> bool:
@@ -722,6 +729,232 @@ def _parse_tool_calls(
     return dumped
 
 
+# The delta field each text channel streams in
+_DELTA_FIELDS = {REASONING: "delta_reasoning_content", CONTENT: "delta_content"}
+
+
+def _append_text_frame(frames: list, key: str, text: str, logprobs: Optional[list] = None):
+    """
+    Add text to a chunk's frames: to the last frame if it carries the same
+    field, otherwise as a new frame. Reasoning, content and tool call deltas
+    each get their own frames, in the order they were generated. The token
+    logprobs of the text ride with it, under "_logprobs".
+    """
+
+    if not text:
+        return
+    if frames and key in frames[-1]:
+        frames[-1][key] += text
+    else:
+        frames.append({key: text})
+    if logprobs:
+        frames[-1].setdefault("_logprobs", []).extend(logprobs)
+
+
+def _frame_packet(index: int, frame: dict) -> dict:
+    """A frame as a stream packet for one choice, its logprobs as logprob_response."""
+
+    packet = {"index": index, **frame}
+    logprobs = packet.pop("_logprobs", None)
+    if logprobs:
+        packet["logprob_response"] = ChatCompletionLogprobs(content=logprobs)
+    return packet
+
+
+class _ChoiceOutput:
+    """
+    One choice's output, routed from the parser's channel events into frames in
+    the order generated: reasoning and content text (never both in one frame, as
+    clients treat the first content delta as the phase transition) and, with a
+    delta streamer, tool call fragments. A streaming response sends each chunk's
+    frames and a non-streaming one concatenates them, so both carry the same
+    output.
+
+    Tool call text is resolved one run at a time, a run being the tool text
+    between other output (one or more call blocks): when output resumes, or at
+    the finish. A run that makes no call is output as text where it stood, on
+    the text channel it interrupted (the parser marks phase changes with empty
+    events, so this holds even with no text between a reasoning tag and a
+    call). The calls of the other runs are made at the finish, and only by a
+    generation that ended on its own: one cut off by the token limit, a cancel
+    or loop detection may end inside a call, which a client must not run. It
+    keeps its finish reason, as the Messages API keeps max_tokens, and its runs
+    are output as text instead. Output after a run that made calls waits for
+    the finish, as in the Messages API, so that run's text, if output, stands
+    where it was written. So a finish reason of tool_calls always comes with
+    calls, and no output is lost or reordered.
+    """
+
+    def __init__(
+        self,
+        tool_format: Optional[str],
+        label: str,
+        param_types: Optional[dict] = None,
+        streamer=None,
+        start_in_reasoning: bool = False,
+    ):
+        self.tool_format = tool_format
+        self.label = label
+        self.param_types = param_types
+        self.streamer = streamer
+
+        # The frames produced since the last take_frames()
+        self.frames: list[dict] = []
+
+        # The text channel output last went to: the one a run of tool text interrupts
+        self.channel = REASONING if start_in_reasoning else CONTENT
+
+        self.tool_text = ""  # all tool text, for the streamer's cross-check
+        self.run = ""  # the open run
+        self.run_streamed = False  # whether the streamer emitted fragments for it
+        self.calls: list = []  # the calls of closed runs, as parsed (not streamed)
+
+        # Output from the first run that made calls on, as (channel, text,
+        # is_run, logprobs), held until the finish says whether those calls
+        # are made
+        self.deferred: list = []
+
+        # Content token logprobs not yet matched with text (a JSON answer's
+        # stripped lead has none): they go with the next content text
+        self.logprobs: list = []
+
+    def feed(self, events: list, logprobs: Optional[list] = None):
+        """
+        Route a chunk's (channel, text) events. logprobs are those of the
+        content tokens whose text the chunk outputs (iter_generation_events
+        holds back those of text the parser holds): they go with its first
+        content text.
+        """
+
+        if logprobs:
+            self.logprobs += logprobs
+
+        for channel, text in events:
+            if channel == TOOL:
+                self.tool_text += text
+                self.run += text
+                if self.streamer is not None:
+                    deltas = self.streamer.feed(text)
+                    if deltas:
+                        self.run_streamed = True
+                        self.frames.append({"delta_tool_calls": deltas})
+            else:
+                # An empty event marks a phase change: it closes the run all the
+                # same, and says which channel the next one interrupts
+                self._close_run()
+                self._emit(channel, text)
+                self.channel = channel
+
+    def take_frames(self) -> list:
+        """The frames produced since the last call."""
+
+        frames, self.frames = self.frames, []
+        return frames
+
+    def finish(self, finish_reason: str) -> tuple[list, str]:
+        """
+        Settle the choice at its finish. Returns (calls, finish_reason): the
+        calls to send in OAI format (none if they were streamed as fragments)
+        and the choice's finish reason.
+        """
+
+        # A cut-off generation may end inside a call: the open run is output
+        # as text, unparsed
+        self._close_run(parse=finish_reason == "stop")
+        calls, finish_reason = self._settle(finish_reason)
+
+        # The held output goes out in order, with the text of runs whose calls
+        # aren't made
+        for channel, text, is_run, logprobs in self.deferred:
+            if not (is_run and calls):
+                _append_text_frame(self.frames, _DELTA_FIELDS[channel], text, logprobs)
+        self.deferred = []
+        return calls, finish_reason
+
+    def take_logprobs(self) -> list:
+        """Logprobs no text came for: content tokens whose text was never output."""
+
+        logprobs, self.logprobs = self.logprobs, []
+        return logprobs
+
+    def _emit(self, channel: str, text: str, is_content_text: bool = True):
+        if not text:
+            return
+        logprobs = []
+        if channel == CONTENT and is_content_text:
+            logprobs, self.logprobs = self.logprobs, []
+        if self.deferred:
+            self.deferred.append((channel, text, False, logprobs))
+        else:
+            _append_text_frame(self.frames, _DELTA_FIELDS[channel], text, logprobs)
+
+    def _close_run(self, parse: bool = True):
+        run, streamed = self.run, self.run_streamed
+        self.run, self.run_streamed = "", False
+
+        # A streamed run is out already, as call fragments
+        if not run or streamed:
+            return
+
+        if parse:
+            calls = _parse_tool_calls(run, self.tool_format, self.label, self.param_types)
+            if calls:
+                self.calls += calls
+                self.deferred.append((self.channel, run, True, []))
+                return
+            xlogger.warning(
+                f"{self.label}: the model's tool call could not be parsed "
+                f"({self.tool_format}); its text is output as is",
+                {"tool_format": self.tool_format, "tool_text": run},
+            )
+
+        # Tool text: no content tokens' logprobs belong to it
+        self._emit(self.channel, run, is_content_text=False)
+
+    def _settle(self, finish_reason: str) -> tuple[list, str]:
+        if not self.tool_text:
+            return [], finish_reason
+
+        streamed = self.streamer is not None and self.streamer.emitted
+        if streamed:
+            names = self.streamer.names
+            xlogger.info(
+                f"{self.label}: streamed {len(names)} tool call"
+                f"{'' if len(names) == 1 else 's'} ({self.tool_format}): " + ", ".join(names)
+            )
+
+        if finish_reason != "stop":
+            if streamed:
+                message = "after streaming tool calls; the last call may be incomplete"
+            else:
+                message = "inside or after a tool call, so no call is made"
+            xlogger.warning(
+                f"{self.label}: generation ended with finish_reason {finish_reason} {message}",
+                {"tool_format": self.tool_format, "tool_text": self.tool_text},
+            )
+            return [], finish_reason
+
+        if streamed:
+            # The client assembles the streamed calls itself. They are complete
+            # only if the end-of-stream parse finds the same calls: a stop string
+            # can end the generation inside one
+            if self.streamer.verify(self.tool_text, self.label):
+                return [], "tool_calls"
+            xlogger.warning(
+                f"{self.label}: the streamed tool calls are incomplete, so the finish "
+                "reason stays stop"
+            )
+            return [], finish_reason
+
+        if self.calls:
+            # Numbered within the choice, as OpenAI does
+            for index, call in enumerate(self.calls):
+                call["index"] = index
+            return self.calls, "tool_calls"
+
+        return [], finish_reason
+
+
 def _resolve_reasoning_budget(data: ChatCompletionRequest, mc) -> tuple[Optional[int], str]:
     """
     Resolve the reasoning token budget and forced message from the request and
@@ -790,13 +1023,13 @@ async def iter_generation_events(
         tool_format = "harmony"
         use_think = False
         use_tool = False
-        parser = HarmonyStreamParser(initial_channel)
+        parser = HarmonyStreamParser(initial_channel, mark_phases=True)
     elif mc.muse_glimmer:
         # Same for Muse Glimmer, with recipients in place of channels
         tool_format = "muse_glimmer"
         use_think = False
         use_tool = False
-        parser = GlimmerStreamParser(initial_channel)
+        parser = GlimmerStreamParser(initial_channel, mark_phases=True)
     else:
         tool_format = mc.tool_format
         t_tool_start, t_tool_end = get_toolcall_tags(tool_format)
@@ -811,6 +1044,9 @@ async def iter_generation_events(
             tool_end=t_tool_end if use_tool else None,
             start_in_reasoning=start_in_reasoning_mode,
             tool_calls_in_reasoning=mc.tool_calls_in_reasoning,
+            # Empty events mark phase changes, for consumers that route
+            # tool call text back to text (see _ChoiceOutput); others skip them
+            mark_phases=True,
         )
 
     # Reasoning budget: when the reasoning phase exceeds the budget, force
@@ -844,6 +1080,47 @@ async def iter_generation_events(
     # reasoning (the grammar allows it); the client gets the JSON alone
     strip_content_lead = bool(params.json_schema)
 
+    def strip_lead(events):
+        nonlocal strip_content_lead
+        if not strip_content_lead:
+            return events
+        stripped = []
+        for channel, sub in events:
+            # An empty event is a phase marker, kept as it is
+            if channel == CONTENT and strip_content_lead and sub:
+                sub = sub.lstrip()
+                strip_content_lead = not sub
+                if not sub:
+                    continue
+            stripped.append((channel, sub))
+        return stripped
+
+    # Content token logprobs whose text the parser holds back (the possible
+    # start of a tag): they wait for the packet that outputs it
+    held_logprobs = []
+
+    def packet_logprobs(generation, content_chunk, held_out):
+        """
+        The logprobs of the content tokens whose text this packet outputs.
+        A chunk with a tag, or outside content, adds none of its own; the
+        text held before it either comes out first, as content, or went
+        into the tag.
+        """
+        nonlocal held_logprobs
+        if not content_chunk:
+            ready = held_logprobs if held_out else []
+            held_logprobs = []
+            return ready
+        held_logprobs += generation.get("logprobs_content") or []
+        # The held text is the end of the text fed: the last tokens' text
+        kept, chars = len(held_logprobs), 0
+        while kept and chars < parser.held:
+            kept -= 1
+            chars += len(held_logprobs[kept].token or "")
+        ready, held_logprobs = held_logprobs[:kept], held_logprobs[kept:]
+        return ready
+
+    finished = False
     new_generation = None
     try:
         new_generation = mc.stream_generate(
@@ -868,19 +1145,14 @@ async def iter_generation_events(
             finish_reason = generation.get("finish_reason")
 
             events = parser.feed(text) if text else []
+            # All of the chunk's text is content: no tag, and still in content
+            content_chunk = not (text and parser.saw_tag) and parser.in_content
+            held_out = parser.held_out if text else 0
             if finish_reason:
                 events += parser.finish()
-
-            if strip_content_lead:
-                stripped = []
-                for channel, sub in events:
-                    if channel == CONTENT and strip_content_lead:
-                        sub = sub.lstrip()
-                        strip_content_lead = not sub
-                        if not sub:
-                            continue
-                    stripped.append((channel, sub))
-                events = stripped
+                finished = True
+            events = strip_lead(events)
+            logprobs = packet_logprobs(generation, content_chunk, held_out)
 
             if parser.in_reasoning != phase_applied and not finish_reason:
                 # Retried on the next chunk if the backend can't switch yet
@@ -908,10 +1180,24 @@ async def iter_generation_events(
                 "events": events,
                 "tool_format": tool_format,
                 "use_tool": use_tool,
-                "content_logprobs": not parser.saw_tag and parser.in_content,
+                "logprobs": logprobs,
             }
             if finish_reason:
                 break
+
+        if not finished:
+            # The generation ended without a finish (its job cancelled): the
+            # text the parser holds back, as the possible start of a tag, is
+            # output all the same, as a last packet without a finish reason
+            events = strip_lead(parser.finish())
+            if events:
+                yield {
+                    "generation": {},
+                    "events": events,
+                    "tool_format": tool_format,
+                    "use_tool": use_tool,
+                    "logprobs": held_logprobs,
+                }
     finally:
         if new_generation is not None:
             await new_generation.aclose()
@@ -934,8 +1220,8 @@ async def _chat_stream_collector(
     choice.
 
     In streaming mode, emits chunks of text to be emitted as deltas to the client, divided into
-    reasoning/content/tool phases. Tool calls are parsed together at the end of stream, so the
-    last chunk contains all tool calls collected for the turn.
+    reasoning/content/tool phases (see _ChoiceOutput). Tool calls are sent with the last chunk,
+    or as fragments while they are generated for formats with a delta streamer.
 
     In non-streaming mode, collects everything with the same logic but then emits a single
     response packet at the end, to be combined with any other choices (for n>1 requests) and
@@ -943,26 +1229,31 @@ async def _chat_stream_collector(
     """
 
     label = label or f"request {request_id}"
+    finish_reason = None
+    calls: list = []
+
+    # Non-streaming: the response's text and content logprobs, from the
+    # concatenated frames
     full_reasoning = ""
     full_content = ""
-    full_tool = ""
-    tool_format = getattr(model.container, "tool_format", None)
+    full_logprobs: list = []
 
-    # Collect logprobs
-    collected_logprobs = []
+    def collect(frames: list):
+        nonlocal full_reasoning, full_content
+        for frame in frames:
+            full_reasoning += frame.get("delta_reasoning_content", "")
+            full_content += frame.get("delta_content", "")
+            full_logprobs.extend(frame.get("_logprobs", []))
 
     # Parameter types declared by the request's tools: a string parameter is
     # never reinterpreted as a JSON literal, and the delta streamer can emit it
     # as it is generated
     param_types = param_types_from_tools(params.tools)
 
-    # Incremental tool_calls deltas: for formats that support it, emit
-    # OpenAI-style tool call fragments as they are generated instead of one
-    # complete delta at end of stream. The end-of-stream parse stays as the
-    # fallback whenever the streamer produced nothing. Created on the first
-    # packet, once the active tool format is known.
-    tool_streamer = None
-    streamer_ready = False
+    # Created on the first packet, once the active tool format is known. For
+    # formats that support it, a delta streamer emits OpenAI-style tool call
+    # fragments as they are generated, instead of complete calls at the end.
+    output: Optional[_ChoiceOutput] = None
 
     source = iter_generation_events(
         request_id,
@@ -986,90 +1277,78 @@ async def _chat_stream_collector(
                 continue
 
             finish_reason = generation.get("finish_reason")
-            events = packet["events"]
-            tool_format = packet["tool_format"]
 
-            if not streamer_ready:
-                streamer_ready = True
+            if output is None:
+                tool_format = packet["tool_format"]
+                streamer = None
                 if streaming_mode and packet["use_tool"]:
-                    tool_streamer = make_delta_streamer(tool_format, param_types)
+                    streamer = make_delta_streamer(tool_format, param_types)
+                output = _ChoiceOutput(
+                    tool_format, label, param_types, streamer, start_in_reasoning_mode
+                )
 
-            delta_reasoning = ""
-            delta_content = ""
-            tool_deltas: list = []
-            for channel, sub in events:
-                if channel == REASONING:
-                    delta_reasoning += sub
-                    full_reasoning += sub
-                elif channel == CONTENT:
-                    delta_content += sub
-                    full_content += sub
-                else:
-                    full_tool += sub
-                    if tool_streamer is not None:
-                        tool_deltas.extend(tool_streamer.feed(sub))
+            # Logprobs in the content span only, skipping chunks that contain a
+            # phase transition; they go out with their text
+            output.feed(packet["events"], packet["logprobs"])
+            if finish_reason:
+                calls, finish_reason = output.finish(finish_reason)
+            frames = output.take_frames()
 
-            # Collect logprobs in content span only, skipping chunks that
-            # contain a phase transition
-            if "logprobs_content" in generation and packet["content_logprobs"]:
-                collected_logprobs += generation["logprobs_content"]
-
-            # Add the output and emit
             if streaming_mode:
-                # A chunk can span the end of the reasoning phase (merged
-                # generator results). Emit the reasoning tail as its own
-                # delta so no SSE frame carries both reasoning_content and
-                # content: clients treat the first content delta as the
-                # phase transition.
-                if delta_reasoning and delta_content:
-                    await gen_queue.put(
-                        {"index": task_idx, "delta_reasoning_content": delta_reasoning}
-                    )
-                    delta_reasoning = ""
+                if finish_reason:
+                    generation["finish_reason"] = finish_reason
+                generation["delta_tool_calls"] = calls or ""
 
-                if delta_content:
-                    if len(collected_logprobs):
-                        generation["logprob_response"] = ChatCompletionLogprobs(
-                            content=collected_logprobs
-                        )
-                        collected_logprobs = []
-                generation["delta_reasoning_content"] = delta_reasoning
-                generation["delta_content"] = delta_content
-                generation["delta_tool_calls"] = ""
-                if tool_deltas:
-                    await gen_queue.put({"index": task_idx, "delta_tool_calls": tool_deltas})
-                if finish_reason and full_tool:
-                    if tool_streamer is not None and tool_streamer.emitted:
-                        # Fragments were streamed; the client assembles the
-                        # calls itself, so only cross-check against the
-                        # authoritative parse and close the finish reason.
-                        tool_streamer.verify(full_tool, label)
-                        names = tool_streamer.names
-                        xlogger.info(
-                            f"{label}: streamed {len(names)} tool call"
-                            f"{'' if len(names) == 1 else 's'} ({tool_format}): " + ", ".join(names)
-                        )
-                    else:
-                        generation["delta_tool_calls"] = _parse_tool_calls(
-                            full_tool, tool_format, label, param_types
-                        )
-                    generation["finish_reason"] = "tool_calls"
+                # Every frame but the last goes out on its own; the last rides on
+                # the backend's chunk, with any finish reason, usage and timings
+                last = _frame_packet(task_idx, frames.pop()) if frames else {}
+                for frame in frames:
+                    await gen_queue.put(_frame_packet(task_idx, frame))
+                generation["delta_reasoning_content"] = last.get("delta_reasoning_content", "")
+                generation["delta_content"] = last.get("delta_content", "")
+                if last.get("delta_tool_calls"):
+                    generation["delta_tool_calls"] = last["delta_tool_calls"]
+                if "logprob_response" in last:
+                    generation["logprob_response"] = last["logprob_response"]
                 await gen_queue.put(generation)
+            else:
+                collect(frames)
 
             # End
             if finish_reason:
                 break
 
+        # The backend ends every generation with a finish reason; one that
+        # stops without (its job cancelled) ends the choice as aborted, so the
+        # response is never left open or reported as complete. Output still
+        # held (a tool call's text) goes out first
+        if not finish_reason:
+            xlogger.debug(f"{label}: generation ended without a finish reason")
+            finish_reason = "abort"
+            frames = []
+            if output is not None:
+                output.finish(finish_reason)
+                frames = output.take_frames()
+            if streaming_mode:
+                for frame in frames:
+                    await gen_queue.put(_frame_packet(task_idx, frame))
+                await gen_queue.put(aborted_finish(task_idx))
+            else:
+                collect(frames)
+                generation.update(aborted_finish(task_idx))
+
         # In non-streaming mode, return everything as a single result
         if not streaming_mode:
+            # Content tokens whose text was held back and never output count too
+            if output is not None:
+                full_logprobs.extend(output.take_logprobs())
             has_content = bool(full_content.strip())
-            if has_content and len(collected_logprobs):
-                generation["logprob_response"] = ChatCompletionLogprobs(content=collected_logprobs)
+            if has_content and full_logprobs:
+                generation["logprob_response"] = ChatCompletionLogprobs(content=full_logprobs)
             generation["reasoning_content"] = full_reasoning
             generation["content"] = full_content if has_content else None
-            generation["tool_calls"] = _parse_tool_calls(full_tool, tool_format, label, param_types)
-            if full_tool:
-                generation["finish_reason"] = "tool_calls"
+            generation["tool_calls"] = calls
+            generation["finish_reason"] = finish_reason
             return generation
 
     except Exception as e:
@@ -1174,7 +1453,7 @@ async def stream_generate_chat_completion(
                     if remaining_n == 0:
                         usage_chunk, usage_chunk_dict = _compose_serialize_stream_usage_chunk(
                             request.state.id,
-                            aggregate_usage_stats(usage_stats_list),
+                            aggregate_usage_stats(usage_stats_list) or no_usage(),
                             generation["index"],
                             finish_reason,
                             model_path.name,
@@ -1186,8 +1465,11 @@ async def stream_generate_chat_completion(
                             usage_chunk_dict,
                         )
 
-            # Check if all tasks are completed
-            if all(task.done() for task in gen_tasks) and gen_queue.empty():
+            # Each choice's collector ends with exactly one finish (or an
+            # exception, raised above), its last frame: the stream is done once
+            # every choice has finished. Whether the collector tasks have
+            # returned doesn't matter, and may lag behind their last frame
+            if remaining_n == 0:
                 xlogger.debug(f"{request_tag(request)} chat completion stream finished")
                 yield "[DONE]"
                 break

@@ -3,6 +3,7 @@ import unittest
 from endpoints.OAI.utils.stream_parser import (
     CONTENT,
     REASONING,
+    TOOL,
     GlimmerStreamParser,
     HarmonyStreamParser,
     TagStreamParser,
@@ -149,6 +150,103 @@ class TagStreamParserTests(unittest.TestCase):
         out = collect(p, chunks)
         self.assertEqual(out["reasoning"], "I think so\n")
         self.assertEqual(out["content"], "\n\nYes, 4.")
+
+
+class PhaseMarkerTests(unittest.TestCase):
+    """
+    With mark_phases, an empty event on the channel entered marks each phase
+    change, so tool call text right after a reasoning tag can be routed back to
+    the channel it interrupted.
+    """
+
+    def test_off_by_default(self):
+        events = qwen_parser().feed("<think>a</think>b")
+
+        self.assertEqual(events, [(REASONING, "a"), (CONTENT, "b")])
+
+    def test_markers_on_reasoning_tags(self):
+        parser = qwen_parser(mark_phases=True)
+
+        self.assertEqual(
+            parser.feed("<think><tool_call>x</tool_call></think><tool_call>y</tool_call>"),
+            [
+                (REASONING, ""),
+                (TOOL, "<tool_call>x</tool_call>"),
+                (CONTENT, ""),
+                (TOOL, "<tool_call>y</tool_call>"),
+            ],
+        )
+
+    def test_marker_merges_with_text_on_its_channel(self):
+        parser = qwen_parser(mark_phases=True)
+
+        self.assertEqual(parser.feed("<think>a</think>b"), [(REASONING, "a"), (CONTENT, "b")])
+
+    def test_harmony_tool_message_marks_its_channel(self):
+        analysis = "<|channel|>analysis to=functions.f <|constrain|>json<|message|>{}<|call|>"
+        commentary = "<|channel|>commentary to=functions.f <|constrain|>json<|message|>{}<|call|>"
+
+        for header, phase in ((analysis, REASONING), (commentary, CONTENT)):
+            with self.subTest(phase=phase):
+                events = HarmonyStreamParser(mark_phases=True).feed(header)
+                self.assertEqual(events[0], (phase, ""))
+                self.assertEqual(events[1][0], TOOL)
+
+    def test_glimmer_tool_message_is_content(self):
+        events = GlimmerStreamParser(mark_phases=True).feed(
+            "<|start|>assistant to=tool.f<|message|>x<|eom|>"
+        )
+
+        self.assertEqual(events[0], (CONTENT, ""))
+
+
+class HeldTextTests(unittest.TestCase):
+    """
+    held counts the fed text not yet output, and held_out how much of the text
+    held before a feed it output as content, so logprobs can follow the text.
+    """
+
+    def test_tag_prefix_is_held_then_output(self):
+        parser = qwen_parser()
+
+        self.assertEqual(parser.feed("abc<"), [(CONTENT, "abc")])
+        self.assertEqual((parser.held, parser.held_out), (1, 0))
+        self.assertEqual(parser.feed("b>"), [(CONTENT, "<b>")])
+        self.assertEqual((parser.held, parser.held_out), (0, 1))
+
+    def test_held_text_that_completes_a_tag_is_not_output(self):
+        for chunk in ("tool_call>x</tool_call>y", "/think>y", "think>y"):
+            for mark_phases in (False, True):
+                with self.subTest(chunk=chunk, mark_phases=mark_phases):
+                    parser = qwen_parser(mark_phases=mark_phases)
+                    parser.feed("a<")
+                    parser.feed(chunk)
+                    self.assertEqual(parser.held_out, 0)
+
+    def test_held_text_output_before_a_tag(self):
+        parser = qwen_parser()
+        parser.feed("a<")
+
+        self.assertEqual(parser.feed("b<tool_call>"), [(CONTENT, "<b"), (TOOL, "<tool_call>")])
+        self.assertEqual(parser.held_out, 1)
+
+    def test_whitespace_after_reasoning_is_held(self):
+        parser = qwen_parser()
+        parser.feed("<think>a</think>")
+
+        self.assertEqual(parser.feed("\n\n"), [])
+        self.assertEqual(parser.held, 2)
+        self.assertEqual(parser.feed("b"), [(CONTENT, "\n\nb")])
+        self.assertEqual((parser.held, parser.held_out), (0, 2))
+
+    def test_channel_parser_holds_a_token_prefix(self):
+        parser = HarmonyStreamParser(initial_channel=CONTENT)
+
+        self.assertEqual(parser.feed("ok<|"), [(CONTENT, "ok")])
+        self.assertEqual(parser.held, 2)
+        # The held text was a token's start: the next message's text isn't it
+        parser.feed("end|><|start|>assistant<|channel|>final<|message|>more")
+        self.assertEqual(parser.held_out, 0)
 
 
 class ContinuedMessageTests(unittest.TestCase):

@@ -678,6 +678,23 @@ class AccumulatorTests(unittest.TestCase):
         self.assertFalse(any(e["type"] == "content_block_start" for e in events))
         self.assertEqual(events[-2]["delta"]["stop_reason"], "max_tokens")
 
+    def test_cancel_fails_and_never_releases_tool(self):
+        # A cancelled job (status page, unload) may stop inside a call, which the
+        # parser can close as if complete. No stop reason says the turn was
+        # interrupted, so it fails; a stream has sent the text so far
+        accumulator = MessagesAccumulator(self.data, self.tools, "m", 1)
+        events = accumulator.start()
+        events += accumulator.consume(
+            packet([(CONTENT, "Reading."), (TOOL, tool_text("Read", {"path": "a"}))])
+        )
+        with self.assertRaisesRegex(InvalidModelOutput, "cancelled"):
+            accumulator.finish(finish(finish_reason="abort", eos_reason="cancelled"))
+        self.assertFalse(any(e.get("content_block", {}).get("type") == "tool_use" for e in events))
+        texts = [
+            e["delta"]["text"] for e in events if e.get("delta", {}).get("type") == "text_delta"
+        ]
+        self.assertEqual("".join(texts), "Reading.")
+
     def test_malformed_tool_call_fails(self):
         accumulator = MessagesAccumulator(self.data, self.tools, "m", 1)
         accumulator.consume(packet([(TOOL, "<tool_call><function=Read></tool_call>")]))
@@ -787,6 +804,27 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(folded["content"][1], message["content"][1])
         self.assertEqual(folded["content"][0]["thinking"], "hmm")
         self.assertEqual(folded["usage"], message["usage"])
+
+    async def test_cancel_streams_the_text_held_behind_a_call(self):
+        # Output after a call waits for the finish; a cancel releases its text
+        # (never the call) before the error
+        self.container.chunks = [
+            {"text": "Before" + tool_text("Read", {"path": "a"})},
+            {"text": "After"},
+            finish(finish_reason="abort", eos_reason="cancelled"),
+        ]
+        body = self.body(tools=[READ], stream=True)
+        streamed = await self.client.post("/v1/messages", json=body)
+        events = sse_events(streamed.text)
+        texts = [
+            e["delta"]["text"] for e in events if e.get("delta", {}).get("type") == "text_delta"
+        ]
+        self.assertEqual("".join(texts), "BeforeAfter")
+        self.assertFalse(
+            [e for e in events if e.get("content_block", {}).get("type") == "tool_use"]
+        )
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("cancelled", events[-1]["error"]["message"])
 
     async def test_tool_use_response(self):
         self.container.chunks = [{"text": tool_text("Read", {"path": "x"})}, finish()]

@@ -14,6 +14,9 @@ from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
 from endpoints.OAI.utils.tools import parse_toolcalls
 
 
+CANCELLED = "Generation was cancelled before it finished"
+
+
 class MessageGenerationError(RuntimeError):
     """Generation failed after validation; reported as api_error."""
 
@@ -147,9 +150,36 @@ class MessagesAccumulator:
                 events += self.reasoning(text)
         return events
 
+    def replay(self, parsed):
+        """Output the held segments, as (channel, text, calls to make)."""
+
+        events = []
+        for channel, text, found in parsed:
+            if channel == CONTENT:
+                events += self.text(text)
+            elif channel == REASONING:
+                events += self.reasoning(text)
+            else:
+                for call in found:
+                    events += self.tool_use(call)
+        self.segments = []
+        return events
+
+    def release_text(self):
+        """
+        The text held behind a call, without the calls: what a cancelled
+        generation, which may have stopped inside a call, still outputs
+        before it fails.
+        """
+
+        return self.replay([(channel, text, []) for channel, text in self.segments])
+
     def finish(self, generation):
         if generation.get("eos_reason") == "loop_detected":
             raise InvalidModelOutput("Generation was stopped by loop detection")
+        if generation.get("finish_reason") == "abort":
+            # Ended by generate_message_events, after release_text()
+            raise InvalidModelOutput(CANCELLED)
         limited = generation.get("finish_reason") == "length"
         parsed = []
         calls = []
@@ -174,15 +204,7 @@ class MessagesAccumulator:
         if self.tools.required and not calls and not limited:
             xlogger.warning("tool_choice required a tool call, but the model made none")
 
-        events = []
-        for channel, text, found in parsed:
-            if channel == CONTENT:
-                events += self.text(text)
-            elif channel == REASONING:
-                events += self.reasoning(text)
-            else:
-                for call in found:
-                    events += self.tool_use(call)
+        events = self.replay(parsed)
         events += self.close_block()
 
         stop_sequence = None
@@ -258,8 +280,16 @@ async def generate_message_events(
             await disconnect.poll()
             for event in accumulator.consume(packet):
                 yield event
-            if packet["generation"].get("finish_reason"):
-                final = accumulator.finish(packet["generation"])
+            generation = packet["generation"]
+            if generation.get("finish_reason") == "abort":
+                # Cancelled from the status page or by an unload, possibly
+                # inside a call. No stop reason says the turn was interrupted,
+                # so it fails, once the text generated so far is out
+                for event in accumulator.release_text():
+                    yield event
+                raise InvalidModelOutput(CANCELLED)
+            if generation.get("finish_reason"):
+                final = accumulator.finish(generation)
                 break
         if final is None:
             raise InvalidModelOutput("Generation ended without a terminal result")

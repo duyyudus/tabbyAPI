@@ -144,16 +144,20 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_when_streamer_emits_nothing(self):
         # tool-channel text without any function block: full_tool is
         # non-empty but the streamer produces no fragments, so the
-        # authoritative end-of-stream parse still runs
-        chunks = pieces(RS + RE) + pieces(TC_S + "just noise" + TC_E)
+        # authoritative end-of-stream parse still runs. It finds no call, so
+        # the choice makes none: the finish reason stays stop and the text
+        # goes out as content instead of being dropped
+        noise = TC_S + "just noise" + TC_E
+        chunks = pieces(RS + RE) + pieces(noise)
         mc = make_mc(chunks)
 
         frames, _ = await run_collector(mc, make_request())
 
         self.assertFalse([f for f in frames if f.get("delta_tool_calls")])
         final = frames[-1]
-        self.assertEqual(final["finish_reason"], "tool_calls")
-        self.assertEqual(final["delta_tool_calls"], [])  # authoritative parse: none
+        self.assertEqual(final["finish_reason"], "stop")
+        self.assertEqual(final["delta_tool_calls"], "")
+        self.assertEqual("".join(f.get("delta_content", "") for f in frames), noise)
 
     async def test_tool_choice_none_keeps_old_path(self):
         chunks = pieces(RS + "thinking" + RE) + pieces(tool_text())

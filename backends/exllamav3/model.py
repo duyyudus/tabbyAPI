@@ -2677,6 +2677,8 @@ class ExllamaV3Container:
         return_progress = bool(getattr(params, "return_progress", False))
         stop_after_output = bool(getattr(params, "stop_after_output", False))
         stopped_at_output = False
+        # Set once the job is known to have ended without an EOS result
+        job_ended = False
         prefill_start_time: float | None = None
         prefill_cached_tokens = 0
 
@@ -2725,11 +2727,14 @@ class ExllamaV3Container:
                         if isinstance(nxt, Exception):
                             raise nxt
                         if not isinstance(nxt, dict):
-                            # Cancellation sentinel. A cancel from the status page
-                            # still sends what was generated; the loop ends next
-                            if job_status.cancel_requested:
-                                break
-                            raise CancelledError("Job cancelled while draining results")
+                            # Cancellation sentinel: the job is over. What was
+                            # generated is still sent, then the loop ends below
+                            # without going back to the job's iterator, which
+                            # would wait for a result that never comes: the
+                            # sentinel is gone, and AsyncGenerator.close() puts
+                            # it without flagging the job cancelled
+                            job_ended = True
+                            break
                         if nxt.get("stage") != "streaming":
                             continue
                         span.append(nxt)
@@ -2806,24 +2811,40 @@ class ExllamaV3Container:
                     yield finish_chunk
                     break
 
+                if job_ended:
+                    break
+
                 if chunk and stop_after_output:
                     # Text is out and the job has no EOS of its own to reach;
                     # the loop ends and the response finishes below
                     stopped_at_output = True
                     await job.cancel()
             else:
-                # The job ended without an EOS result. Cancelled from the status
-                # page or stopped at its first output: finish the response with
-                # what was generated. Otherwise the request itself was cancelled
-                # and nothing is sent
-                if job_status.cancel_requested or stopped_at_output:
+                job_ended = True
+
+            if job_ended:
+                # The job ended without an EOS result: stopped at its first
+                # output, or cancelled (from the status page, by an unload that
+                # doesn't wait for jobs, or by the request's own cleanup). Finish
+                # the response with what was generated, so a caller still waiting
+                # gets an end (finish_reason "abort" for a cancel). Nothing is sent
+                # if nobody awaits it: the client went away, or the request was
+                # already cleaned up, which also cancels the job
+                awaited = not disconnect_handler.disconnected and (
+                    disconnect_handler.has_cleanup_task(id(job))
+                )
+                if awaited:
+                    cancelled = job_status.cancel_requested or not stopped_at_output
                     if job_status.cancel_requested:
                         xlogger.warning(f"{label}: cancelled from the status page")
+                    elif cancelled:
+                        xlogger.warning(
+                            f"{label}: the job was cancelled before it finished; "
+                            "ending the response with finish_reason abort"
+                        )
                     finish_chunk = self.handle_finish_chunk(
                         {
-                            "eos_reason": (
-                                "cancelled" if job_status.cancel_requested else "max_new_tokens"
-                            ),
+                            "eos_reason": "cancelled" if cancelled else "max_new_tokens",
                             "prompt_tokens": context_len,
                             "cached_tokens": prefill_cached_tokens,
                             "new_tokens": generated_tokens,

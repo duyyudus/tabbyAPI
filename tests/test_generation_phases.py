@@ -130,7 +130,8 @@ class JsonLeadTests(unittest.IsolatedAsyncioTestCase):
         packets = await run(PhaseContainer(JSON_AFTER_REASONING), json_schema=SCHEMA)
         for item in packets:
             for channel, sub in item["events"]:
-                if channel == CONTENT:
+                # An empty event marks the end of reasoning and carries no text
+                if channel == CONTENT and sub:
                     self.assertTrue(sub.strip(), item)
 
     async def test_backend_text_is_left_unmodified(self):

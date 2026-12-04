@@ -27,6 +27,9 @@ from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
 from endpoints.OAI.utils.tools import parse_toolcalls
 
 
+CANCELLED = "Generation was cancelled before it finished"
+
+
 class ResponsesAccumulator:
     def __init__(self, data, tools, model_name):
         self.response = ResponseObject(
@@ -237,8 +240,40 @@ class ResponsesAccumulator:
         )
         return events
 
-    def finish(self, generation):
+    def replay(self, parsed_segments, status):
+        """
+        Output the held segments, as (channel, text, calls to make), closing
+        the items they end with status.
+        """
+
         events = []
+        for channel, text, calls in parsed_segments:
+            if channel == CONTENT:
+                events += self.close_reasoning(status)
+                events += self.text(text)
+            elif channel == REASONING:
+                events += self.close_text(status)
+                events += self.think(text)
+            else:
+                events += self.close_text(status)
+                events += self.close_reasoning(status)
+                for call in calls or []:
+                    events += self.emit_call(call)
+        self.segments = []
+        return events
+
+    def release_text(self):
+        """
+        The text held behind a call, without the calls: what a cancelled
+        generation, which may have stopped inside a call, still outputs
+        before it fails.
+        """
+
+        return self.replay([(c, t, None) for c, t in self.segments], "incomplete")
+
+    def record_usage(self, generation):
+        """Take the token counts from the backend's finish chunk."""
+
         prompt_tokens = generation.get("prompt_tokens")
         output_tokens = generation.get("gen_tokens")
         if prompt_tokens is not None and output_tokens is not None:
@@ -250,9 +285,16 @@ class ResponsesAccumulator:
                     cached_tokens=round(generation.get("cached_tokens") or 0)
                 ),
             )
+
+    def finish(self, generation):
+        events = []
+        self.record_usage(generation)
         limited = generation.get("finish_reason") == "length"
         if generation.get("eos_reason") == "loop_detected":
             raise InvalidModelOutput("Generation was stopped by loop detection")
+        if generation.get("finish_reason") == "abort":
+            # Ended by generate_response_events, after release_text()
+            raise InvalidModelOutput(CANCELLED)
         # Never release a possibly truncated executable call on a token-limit stop.
         parsed_segments = []
         if not limited:
@@ -290,18 +332,7 @@ class ResponsesAccumulator:
                     ) from exc
         else:
             parsed_segments = [(c, t, None) for c, t in self.segments]
-        for channel, text, calls in parsed_segments:
-            if channel == CONTENT:
-                events += self.close_reasoning("incomplete" if limited else "completed")
-                events += self.text(text)
-            elif channel == REASONING:
-                events += self.close_text("incomplete" if limited else "completed")
-                events += self.think(text)
-            else:
-                events += self.close_text("incomplete" if limited else "completed")
-                events += self.close_reasoning("incomplete" if limited else "completed")
-                for call in calls or []:
-                    events += self.emit_call(call)
+        events += self.replay(parsed_segments, "incomplete" if limited else "completed")
         events += self.close_text("incomplete" if limited else "completed")
         events += self.close_reasoning("incomplete" if limited else "completed")
         self.response.status = "incomplete" if limited else "completed"
@@ -344,8 +375,18 @@ async def generate_response_events(
             await disconnect_handler.poll()
             for event in accumulator.consume(packet):
                 yield event
-            if packet["generation"].get("finish_reason"):
-                for event in accumulator.finish(packet["generation"]):
+            generation = packet["generation"]
+            if generation.get("finish_reason") == "abort":
+                # Cancelled from the status page or by an unload, possibly
+                # inside a call. No incomplete reason the API defines says
+                # cancelled, so the response fails, keeping its output so far
+                # and the tokens it used
+                accumulator.record_usage(generation)
+                for event in accumulator.release_text():
+                    yield event
+                raise InvalidModelOutput(CANCELLED)
+            if generation.get("finish_reason"):
+                for event in accumulator.finish(generation):
                     yield event
                 break
         if not accumulator.finished:

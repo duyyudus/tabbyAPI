@@ -250,11 +250,12 @@ class ToolCallDeltaEmitter:
 
     # -- end-of-stream cross-check
 
-    def verify(self, authoritative: list, label: str):
+    def verify(self, authoritative: list, label: str) -> bool:
         """
         Compare the streamed assembly against the authoritative end-of-stream
-        parse (ToolCall objects). Log-only: streamed fragments cannot be
-        retracted.
+        parse (ToolCall objects). Streamed fragments cannot be retracted, so a
+        divergence is logged; returns whether the streamed calls are the
+        complete calls of the output.
 
         Byte-identical for well-formed calls. Degenerate inputs (duplicate
         parameter keys) may differ in bytes but must parse to the same calls,
@@ -268,7 +269,7 @@ class ToolCallDeltaEmitter:
             mine = list(zip(self._names, self._assembled, strict=False))
             theirs = [(c.function.name, c.function.arguments) for c in authoritative]
             if mine == theirs:
-                return
+                return True
 
             parsed_equal = len(mine) == len(theirs) and all(
                 n1 == n2 and json.loads(a1) == json.loads(a2)
@@ -280,6 +281,7 @@ class ToolCallDeltaEmitter:
                     f"for {label} (duplicate parameter keys?)",
                     {"streamed": mine, "authoritative": theirs},
                 )
+                return True
             else:
                 # The common cause in practice: generation was cut off inside a
                 # call, and the end-of-stream regex drops a function block that
@@ -295,8 +297,10 @@ class ToolCallDeltaEmitter:
                     f"Tool-call delta stream differs from end-of-stream parse for {label}{hint}",
                     {"streamed": mine, "authoritative": theirs},
                 )
+                return False
         except Exception as exc:  # never fail the stream on verification
             xlogger.debug(f"Tool-call delta verification skipped: {exc}")
+            return False
 
 
 _FUNC_OPEN = re.compile(r"<function=([^>\s]+)[^>]*>")
@@ -469,15 +473,18 @@ class QwenToolCallDeltaStreamer:
 
         return deltas
 
-    def verify(self, full_tool: str, label: str):
-        """Cross-check against the end-of-stream parse of the same text and schema."""
+    def verify(self, full_tool: str, label: str) -> bool:
+        """
+        Cross-check against the end-of-stream parse of the same text and schema.
+        Returns whether the streamed calls are the complete calls of the output.
+        """
 
         try:
             authoritative = qwen3_coder.parse_toolcalls(full_tool, param_types=self.param_types)
         except Exception as exc:  # never fail the stream on verification
             xlogger.debug(f"Tool-call delta verification skipped: {exc}")
-            return
-        self.emitter.verify(authoritative, label)
+            return False
+        return self.emitter.verify(authoritative, label)
 
 
 # Formats with an incremental streamer, by canonical format name

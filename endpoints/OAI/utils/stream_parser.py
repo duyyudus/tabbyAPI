@@ -44,6 +44,10 @@ class TagStreamParser:
 
     Whitespace between the end of a reasoning block and the first content is
     held and dropped if no content ever follows.
+
+    With mark_phases, entering and leaving a reasoning block also produces an
+    empty event on the channel it enters, so a consumer knows which text
+    channel tool call text interrupts even when no text separates them.
     """
 
     def __init__(
@@ -54,18 +58,23 @@ class TagStreamParser:
         tool_end: Optional[str] = None,
         start_in_reasoning: bool = False,
         tool_calls_in_reasoning: bool = True,
+        mark_phases: bool = False,
     ):
         self.reasoning_start = reasoning_start
         self.reasoning_end = reasoning_end
         self.tool_start = tool_start
         self.tool_end = tool_end
         self.tool_calls_in_reasoning = tool_calls_in_reasoning
+        self.mark_phases = mark_phases
 
         self.in_reasoning = start_in_reasoning
         self.in_tool = False
 
         # True if any tag was matched during the last feed() call
         self.saw_tag = False
+
+        # How much of the text held before the last feed() it output as content
+        self.held_out = 0
 
         # Unemitted text that may still complete into a tag
         self._pending = ""
@@ -87,10 +96,17 @@ class TagStreamParser:
         """True while text is being routed to the content channel."""
         return not self.in_reasoning and not self.in_tool
 
+    @property
+    def held(self) -> int:
+        """Characters of fed text not yet emitted: a possible tag, held whitespace."""
+        return len(self._pending) + len(self._held_ws)
+
     def feed(self, text: str) -> List[Tuple[str, str]]:
         """Consume a chunk of generated text, returning (channel, text) events."""
 
         self.saw_tag = False
+        self.held_out = 0
+        held = self.held
         events = []
         self._pending += text
 
@@ -99,6 +115,9 @@ class TagStreamParser:
             if match:
                 i, j = match.span()
                 self._route(self._pending[:i], events)
+                if held:
+                    # Only the first routing can include the held text
+                    self.held_out, held = _held_out(events, held), 0
                 self._pending = self._pending[j:]
                 self._handle_tag(match[0], events)
                 self.saw_tag = True
@@ -107,6 +126,8 @@ class TagStreamParser:
                 hold = self._partial_tag_len()
                 emit_len = len(self._pending) - hold
                 self._route(self._pending[:emit_len], events)
+                if held:
+                    self.held_out = _held_out(events, held)
                 self._pending = self._pending[emit_len:]
                 break
 
@@ -157,10 +178,14 @@ class TagStreamParser:
                 self.in_reasoning = True
                 self._holding_ws = False
                 self._held_ws = ""
+                if self.mark_phases:
+                    events.append((REASONING, ""))
                 return
             if tag == self.reasoning_end:
                 self.in_reasoning = False
                 self._holding_ws = True
+                if self.mark_phases:
+                    events.append((CONTENT, ""))
                 return
 
         if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
@@ -195,7 +220,8 @@ class ChannelStreamParser:
     `{header}<|message|>{body}{_TOOL_END}`, to be parsed with the matching
     tool call format. The token that ends the last message is usually a stop
     token and never arrives in the text; finish() closes an open tool
-    message.
+    message. With mark_phases, a tool message is preceded by an empty event
+    on the text channel it belongs to (_tool_phase).
     """
 
     _HEADER = "header"
@@ -217,7 +243,12 @@ class ChannelStreamParser:
         """Whether a message with this header is routed to the content channel."""
         return self._resolve_channel(header) == CONTENT
 
-    def __init__(self, initial_channel: Optional[str] = None):
+    def _tool_phase(self, header: str) -> str:
+        """The text channel a tool message with this header belongs to."""
+        return CONTENT
+
+    def __init__(self, initial_channel: Optional[str] = None, mark_phases: bool = False):
+        self.mark_phases = mark_phases
         self._state = self._HEADER if initial_channel is None else self._BODY
         self._header = ""
         self._channel = initial_channel
@@ -225,6 +256,9 @@ class ChannelStreamParser:
 
         # True if any structural token was matched during the last feed() call
         self.saw_tag = False
+
+        # How much of the text held before the last feed() it output as content
+        self.held_out = 0
 
         self._token_re = re.compile("|".join(re.escape(t) for t in self._TOKENS))
         self._max_hold = max(len(t) for t in self._TOKENS) - 1
@@ -243,10 +277,17 @@ class ChannelStreamParser:
         """True while text is being routed to the content channel."""
         return self._state == self._BODY and self._channel == CONTENT
 
+    @property
+    def held(self) -> int:
+        """Characters of fed text not yet emitted: a possible structural token."""
+        return len(self._pending)
+
     def feed(self, text: str) -> List[Tuple[str, str]]:
         """Consume a chunk of generated text, returning (channel, text) events."""
 
         self.saw_tag = False
+        self.held_out = 0
+        held = self.held
         events = []
         self._pending += text
 
@@ -255,6 +296,9 @@ class ChannelStreamParser:
             if match:
                 i, j = match.span()
                 self._route(self._pending[:i], events)
+                if held:
+                    # Only the first routing can include the held text
+                    self.held_out, held = _held_out(events, held), 0
                 self._pending = self._pending[j:]
                 self._handle_token(match[0], events)
                 self.saw_tag = True
@@ -263,6 +307,8 @@ class ChannelStreamParser:
                 hold = self._partial_token_len()
                 emit_len = len(self._pending) - hold
                 self._route(self._pending[:emit_len], events)
+                if held:
+                    self.held_out = _held_out(events, held)
                 self._pending = self._pending[emit_len:]
                 break
 
@@ -305,6 +351,8 @@ class ChannelStreamParser:
             if self._state == self._HEADER:
                 self._channel = self._resolve_channel(self._header)
                 if self._channel == TOOL:
+                    if self.mark_phases:
+                        events.append((self._tool_phase(self._header), ""))
                     events.append((TOOL, self._header + "<|message|>"))
                 self._state = self._BODY
             return
@@ -354,6 +402,10 @@ class HarmonyStreamParser(ChannelStreamParser):
         # "final", commentary preambles, and anything unrecognized
         return CONTENT
 
+    def _tool_phase(self, header: str) -> str:
+        # A call from the analysis channel is part of the reasoning
+        return REASONING if re.search(r"<\|channel\|>\s*analysis\b", header) else CONTENT
+
 
 class GlimmerStreamParser(ChannelStreamParser):
     """
@@ -385,6 +437,19 @@ class GlimmerStreamParser(ChannelStreamParser):
             return TOOL
         # to=user and messages without a recipient
         return CONTENT
+
+
+def _held_out(events: List[Tuple[str, str]], held: int) -> int:
+    """
+    How much of the text held before a feed (held characters) the feed's
+    first routing, which begins with it, output as content; events are those
+    of that routing alone. Otherwise the held text went into a tag, or is
+    held still.
+    """
+
+    if events and events[0][0] == CONTENT:
+        return min(len(events[0][1]), held)
+    return 0
 
 
 def _merge_events(events: List[Tuple[str, str]]) -> List[Tuple[str, str]]:

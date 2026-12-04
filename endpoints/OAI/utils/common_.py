@@ -13,13 +13,34 @@ from common.networking import handle_request_error
 from fastapi import HTTPException, Request
 
 
+# Marks the finish of a choice whose generation ended without the backend's
+# finish chunk: the backend reported no usage or timings for it
+_NO_STATS = "_no_stats"
+
+
+def aborted_finish(index: int) -> dict:
+    """
+    The finish of a choice whose generation ended without the backend's finish
+    chunk, as when its job was cancelled: finish_reason abort, with no usage or
+    timings, as nothing was reported.
+    """
+
+    return {"index": index, "finish_reason": "abort", _NO_STATS: True}
+
+
+def no_usage() -> UsageStats:
+    """Usage for a stream's usage chunk when no choice reported any (all aborted)."""
+
+    return UsageStats(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+
+
 def get_usage_stats(
     generation: dict,
 ) -> UsageStats | None:
     """
-    Collect usage stats from generation if it is a finish chunk
+    Collect usage stats from generation if it is a finish chunk that has them
     """
-    if "finish_reason" not in generation:
+    if "finish_reason" not in generation or generation.get(_NO_STATS):
         return None
 
     prompt_tokens = generation.get("prompt_tokens", 0)
@@ -49,13 +70,14 @@ def get_timings(
 ) -> Timings | None:
     """
     Collect llama-server compatible timings from generation if it is a finish chunk
+    that has them
 
     Key mapping follows llama.cpp's server_slot_stats::to_json
     (tools/server/server-common.cpp). Rates are computed from the times, never
     from the backend's *_tokens_per_sec fields, which carry the string
     "Indeterminate" when a time is zero; a zero time yields 0.0 like llama.cpp.
     """
-    if "finish_reason" not in generation:
+    if "finish_reason" not in generation or generation.get(_NO_STATS):
         return None
 
     cache_n = round(generation.get("cached_tokens") or 0)
@@ -94,11 +116,17 @@ def get_timings(
     )
 
 
-def aggregate_usage_stats(usage_stats_list: list[UsageStats]) -> UsageStats:
-    if len(usage_stats_list) == 1:
-        return usage_stats_list[0]
+def aggregate_usage_stats(usage_stats_list: list[UsageStats | None]) -> UsageStats | None:
+    """
+    Usage of several generations of one request. Generations without stats (None,
+    an aborted choice's) are left out; None if no generation has any.
+    """
 
-    usl = usage_stats_list
+    usl = [us for us in usage_stats_list if us is not None]
+    if not usl:
+        return None
+    if len(usl) == 1:
+        return usl[0]
     prompt_tokens = usl[0].prompt_tokens
     prompt_time = usl[0].prompt_time
     prompt_tokens_per_sec = usl[0].prompt_tokens_per_sec

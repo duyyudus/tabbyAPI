@@ -443,6 +443,23 @@ class BaseSamplerRequest(BaseModel):
 
         return "default"
 
+    @model_validator(mode="before")
+    @classmethod
+    def drop_null_fields(cls, data, info: ValidationInfo):
+        """
+        A null field is an omitted one, as in the OpenAI API: it takes its
+        default. Clients send null for options they leave unset, and the code
+        past validation relies on the defaults (null n, logprobs, temperature or
+        response_format would otherwise fail the request, and a null
+        add_generation_prompt would drop the generation prompt). Top-level only:
+        a null inside a message or an object is a value. A reasoning-phase copy
+        (see reasoning_params) is built here, not sent, and its None values stand.
+        """
+
+        if isinstance(data, dict) and not (info.context or {}).get("reasoning_phase"):
+            return {key: value for key, value in data.items() if value is not None}
+        return data
+
     @field_validator("reasoning_override", mode="before")
     def check_reasoning_override(cls, v):
         """Keep the settings that can be swapped for the reasoning block."""

@@ -40,7 +40,13 @@ from endpoints.OAI.types.completion import (
     chat_logprobs_to_completion_logprobs,
 )
 from endpoints.OAI.types.common import Timings, UsageStats
-from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    aborted_finish,
+    aggregate_usage_stats,
+    get_timings,
+    get_usage_stats,
+    no_usage,
+)
 
 
 def _gen_label(request: Request, endpoint: str, n: int, task_idx: int, stream: bool) -> str:
@@ -267,6 +273,17 @@ async def _stream_collector(
             if finish_reason:
                 break
 
+        # The backend ends every generation with a finish reason; one that
+        # stops without (its job cancelled) ends the choice as aborted, so the
+        # response is never left open or reported as complete
+        if not generation.get("finish_reason"):
+            xlogger.debug(f"{label or request_id}: generation ended without a finish reason")
+            if streaming_mode:
+                # The last chunk is already queued; the finish goes out after it
+                await gen_queue.put(aborted_finish(task_idx))
+            else:
+                generation.update(aborted_finish(task_idx))
+
         # In non-streaming mode, return everything as a single result
         if not streaming_mode:
             has_content = bool(full_content.strip())
@@ -372,7 +389,7 @@ async def stream_generate_completion(
                     if remaining_n == 0:
                         usage_chunk, usage_chunk_dict = _compose_serialize_stream_usage_chunk(
                             request.state.id,
-                            aggregate_usage_stats(usage_stats_list),
+                            aggregate_usage_stats(usage_stats_list) or no_usage(),
                             generation["index"],
                             finish_reason,
                             model_path.name,
@@ -384,8 +401,11 @@ async def stream_generate_completion(
                             usage_chunk_dict,
                         )
 
-            # Check if all tasks are completed
-            if all(task.done() for task in gen_tasks) and gen_queue.empty():
+            # Each collector ends with exactly one finish (or an exception,
+            # raised above), its last frame: the stream is done once every
+            # choice has finished, whether or not the collector tasks have
+            # returned yet
+            if remaining_n == 0:
                 xlogger.debug(f"{request_tag(request)} completion stream finished")
                 yield "[DONE]"
                 break

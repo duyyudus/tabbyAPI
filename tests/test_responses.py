@@ -911,6 +911,67 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(disconnect.cleaned)
         self.assertTrue(container.closed)
 
+    async def test_cancel_fails_and_never_releases_tool(self):
+        # A cancelled job (status page, unload) may stop inside a call, which the
+        # parser can close as if complete. No incomplete reason says cancelled,
+        # so the response fails, keeping its output so far
+        data = ResponsesRequest(input="x", tools=[FUNCTION])
+        params, tools = adapt_request(data)
+        container = FakeContainer(
+            [
+                {"text": "before" + tool_text()},
+                {"text": "after"},
+                finish(finish_reason="abort", eos_reason="cancelled"),
+            ]
+        )
+        with patch.object(model, "container", container):
+            result = await collect_response(
+                generate_response_events(data, params, tools, "p", None, "id", "test", Disconnect())
+            )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"]["code"], "server_error")
+        self.assertIn("cancelled", result["error"]["message"])
+        self.assertFalse([i for i in result["output"] if i["type"] == "function_call"])
+        # The text held behind the call is kept too, in order
+        texts = [
+            part["text"]
+            for item in result["output"]
+            if item["type"] == "message"
+            for part in item["content"]
+        ]
+        self.assertEqual(texts, ["before", "after"])
+        self.assertEqual(result["output"][-1]["status"], "incomplete")
+        # The tokens the cancelled generation used are still reported
+        self.assertEqual(
+            (result["usage"]["input_tokens"], result["usage"]["output_tokens"]), (10, 5)
+        )
+        self.assertEqual(result["usage"]["input_tokens_details"]["cached_tokens"], 3)
+
+    async def test_cancel_streams_the_text_held_behind_a_call(self):
+        data = ResponsesRequest(input="x", tools=[FUNCTION])
+        params, tools = adapt_request(data)
+        container = FakeContainer(
+            [
+                {"text": "before" + tool_text()},
+                {"text": "after"},
+                finish(finish_reason="abort", eos_reason="cancelled"),
+            ]
+        )
+        with patch.object(model, "container", container):
+            events = [
+                e
+                async for e in generate_response_events(
+                    data, params, tools, "p", None, "id", "test", Disconnect()
+                )
+            ]
+        deltas = [e["delta"] for e in events if e["type"] == "response.output_text.delta"]
+        self.assertEqual("".join(deltas), "beforeafter")
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["usage"]["total_tokens"], 15)
+        self.assertFalse(
+            [e for e in events if e["type"].startswith("response.function_call_arguments")]
+        )
+
 
 class EndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

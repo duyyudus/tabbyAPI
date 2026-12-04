@@ -5,7 +5,12 @@ from endpoints.OAI.types.common import (
     PromptTokensDetails,
     UsageStats,
 )
-from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_usage_stats
+from endpoints.OAI.utils.common_ import (
+    aborted_finish,
+    aggregate_usage_stats,
+    get_timings,
+    get_usage_stats,
+)
 
 
 def generation(**overrides):
@@ -146,6 +151,25 @@ class UsageStatsSerializationTests(unittest.TestCase):
         self.assertEqual(payload["prompt_tokens_details"]["cached_tokens"], 4)
         self.assertEqual(payload["completion_tokens_details"]["accepted_prediction_tokens"], 3)
         self.assertEqual(payload["completion_tokens_details"]["rejected_prediction_tokens"], 1)
+
+
+class AbortedChoiceUsageTests(unittest.TestCase):
+    """A choice ended without the backend's finish chunk has no stats to report."""
+
+    def test_aborted_finish_reports_no_usage_or_timings(self):
+        self.assertIsNone(get_usage_stats(aborted_finish(1)))
+        self.assertIsNone(get_timings(aborted_finish(1)))
+
+    def test_aggregate_leaves_out_choices_without_stats(self):
+        finished = get_usage_stats(generation())
+
+        self.assertIs(aggregate_usage_stats([None, finished]), finished)
+
+        both = aggregate_usage_stats([finished, None, get_usage_stats(generation())])
+        self.assertEqual(both.completion_tokens, 100)
+
+    def test_aggregate_of_nothing_is_none(self):
+        self.assertIsNone(aggregate_usage_stats([None, None]))
 
 
 if __name__ == "__main__":
