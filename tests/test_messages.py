@@ -14,6 +14,7 @@ from common import model
 from common.auth import check_api_key
 from common.errors import ContextLengthHTTPException
 from common.networking import add_request_id
+from endpoints.Anthropic import router as messages_router
 from endpoints.Anthropic.router import router
 from endpoints.Anthropic.types.messages import CountTokensRequest, MessagesRequest
 from endpoints.Anthropic.utils import messages_input
@@ -26,6 +27,14 @@ from endpoints.Anthropic.utils.signature import (
 )
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
+from common.templating import PromptTemplate
+from test_chat_tool_choice import (
+    QWEN_TEMPLATE,
+    STRICT_TEMPLATE,
+    TEMPLATE,
+    server_overrides,
+    template_container,
+)
 from test_responses import FakeContainer, finish, packet, tool_text
 
 READ = {
@@ -312,53 +321,22 @@ class InputTests(unittest.TestCase):
         )
         self.assertEqual([t.function.name for t in chat.tools], ["Read", "Write"])
         self.assertEqual(tools.allowed, {"Write"})
-        self.assertEqual(chat.messages[-1].content, "hi\n\nCall the Write tool in this response.")
+        self.assertEqual(tools.instruction, "Call the Write tool in this response.")
+        # apply_chat_template places the instruction; the request stays as sent
+        self.assertEqual(chat.messages[-1].content, "hi")
         self.assertFalse(tools.parallel)
-        chat, _ = adapt_request(request(tools=[READ], tool_choice={"type": "none"}))
+        chat, tools = adapt_request(request(tools=[READ], tool_choice={"type": "none"}))
         self.assertEqual([t.function.name for t in chat.tools], ["Read"])
-        self.assertIn("Do not call any tools", chat.messages[-1].content)
+        self.assertIn("Do not call any tools", tools.instruction)
         self.assertEqual(chat.tool_choice, "none")
+        _, tools = adapt_request(request(tools=[READ], tool_choice={"type": "any"}))
+        self.assertEqual(tools.instruction, "Call one of the available tools in this response.")
         chat, _ = adapt_request(request())
         self.assertEqual(chat.tool_choice, "none")
         chat, _ = adapt_request(request(tools=[READ]))
         self.assertEqual(chat.tool_choice, "auto")
         with self.assertRaises(MessagesRequestError):
             adapt_request(request(tools=[READ], tool_choice={"type": "tool", "name": "Nope"}))
-
-    def test_tool_choice_keeps_the_prompt_prefix(self):
-        """A forced or disabled choice changes only the end of the prompt, so the
-        cached prefix of the conversation (tools, system prompt, history) is reused."""
-
-        history = [
-            {"role": "user", "content": "read x"},
-            {
-                "role": "assistant",
-                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}],
-            },
-            {
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "X"}],
-            },
-        ]
-        base, _ = adapt_request(request(system="sys", tools=[READ, WRITE], messages=history))
-        for choice in ({"type": "none"}, {"type": "any"}, {"type": "tool", "name": "Write"}):
-            with self.subTest(choice=choice):
-                chat, _ = adapt_request(
-                    request(system="sys", tools=[READ, WRITE], messages=history, tool_choice=choice)
-                )
-                self.assertEqual(chat.tools, base.tools)
-                self.assertEqual(chat.messages[: len(base.messages)], base.messages)
-                # After tool results the instruction is a short user turn of its own
-                self.assertEqual(len(chat.messages), len(base.messages) + 1)
-                self.assertEqual(chat.messages[-1].role, "user")
-        # A continued assistant message stays last, the instruction before it
-        prefill = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "The"}]
-        chat, _ = adapt_request(
-            request(tools=[READ], messages=prefill, tool_choice={"type": "none"})
-        )
-        self.assertEqual([m.role for m in chat.messages], ["user", "assistant"])
-        self.assertIn("Do not call any tools", chat.messages[0].content)
-        self.assertTrue(chat.continue_final_message)
 
     def test_open_lists_are_accepted(self):
         """Claude Code sends fields and tools that have no local meaning."""
@@ -502,6 +480,143 @@ class InputTests(unittest.TestCase):
         data = CountTokensRequest(model="m", messages=[{"role": "user", "content": "hi"}])
         chat, _ = adapt_request(data)
         self.assertEqual(chat.messages[0].content, "hi")
+
+
+TOOL_TURN = [
+    {"role": "user", "content": "read x"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "I should read it.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"path": "x"}},
+        ],
+    },
+    {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "X"}],
+    },
+]
+
+
+async def messages_prompt(body, template=TEMPLATE, **container_fields):
+    """The prompt the Messages endpoints render for a request body, from count_tokens."""
+
+    mc = template_container()
+    mc.prompt_template = PromptTemplate("test", template)
+    for name, value in container_fields.items():
+        setattr(mc, name, value)
+    prompts = []
+
+    def count(prompt, embeddings):
+        prompts.append(prompt)
+        return 0
+
+    with (
+        patch.object(model, "container", mc),
+        patch.object(messages_router, "count_prompt_tokens", count),
+    ):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=make_app()), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/v1/messages/count_tokens",
+                json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+                | body,
+            )
+    assert response.status_code == 200, response.text
+    return prompts[0]
+
+
+class TurnInstructionTests(unittest.IsolatedAsyncioTestCase):
+    """
+    tool_choice's instruction is placed by the chat code: after the final user
+    message, or as a user message of its own after tool results, unless the
+    template would then render the history differently or refuses that turn.
+    """
+
+    async def test_it_follows_the_final_user_message(self):
+        body = {"tools": [READ, WRITE], "tool_choice": {"type": "tool", "name": "Write"}}
+        prompt = await messages_prompt(body)
+        self.assertIn("<|user|>hi\n\nCall the Write tool in this response.<|end|>", prompt)
+
+    async def test_it_keeps_the_prompt_prefix(self):
+        """A forced or disabled choice changes only the end of the prompt, so the
+        cached prefix of the conversation (tools, system prompt, history) is reused."""
+
+        body = {"system": "sys", "tools": [READ, WRITE], "messages": TOOL_TURN}
+        base = await messages_prompt(body)
+        history = base.removesuffix("<|assistant|>")
+        for choice, instruction in (
+            ({"type": "none"}, "Do not call any tools in this response; reply with text only."),
+            ({"type": "any"}, "Call one of the available tools in this response."),
+            ({"type": "tool", "name": "Write"}, "Call the Write tool in this response."),
+        ):
+            with self.subTest(choice=choice):
+                prompt = await messages_prompt(body | {"tool_choice": choice})
+                # After tool results the instruction is a short user turn of its own
+                self.assertEqual(prompt, f"{history}<|user|>{instruction}<|end|><|assistant|>")
+
+    async def test_a_continued_reply_stays_last(self):
+        prefill = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "The"}]
+        body = {"tools": [READ], "messages": prefill, "tool_choice": {"type": "none"}}
+        prompt = await messages_prompt(body)
+        self.assertIn("<|user|>q\n\nDo not call any tools", prompt)
+        self.assertTrue(prompt.endswith("<|assistant|>The"))
+
+    async def test_reasoning_stays_when_the_template_would_drop_it(self):
+        # Qwen's template, set to drop the reasoning of turns before the latest
+        # user message: one added after the tool result would drop the
+        # reasoning of the turn that made the call, so a system message carries it
+        body = {"tools": [READ], "messages": TOOL_TURN, "tool_choice": {"type": "any"}}
+        prompt = await messages_prompt(
+            body, QWEN_TEMPLATE, template_vars_default={"preserve_thinking": False}
+        )
+        self.assertIn("I should read it.", prompt)
+        self.assertIn(
+            "<|im_start|>system\nCall one of the available tools in this response.", prompt
+        )
+        self.assertEqual(prompt.count("<|im_start|>user"), 2)  # the query, and the tool result
+
+    async def test_switching_the_named_tool_keeps_the_cached_history(self):
+        # Also for a result ending in a newline, which Qwen's template trims
+        for result in ("X", "X\n"):
+            messages = TOOL_TURN[:2] + [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": result}
+                    ],
+                }
+            ]
+            prompts = []
+            for name in ("Read", "Write"):
+                body = {
+                    "tools": [READ, WRITE],
+                    "messages": messages,
+                    "tool_choice": {"type": "tool", "name": name},
+                }
+                prompts.append(
+                    await messages_prompt(
+                        body, QWEN_TEMPLATE, template_vars_default={"preserve_thinking": False}
+                    )
+                )
+            with self.subTest(result=result):
+                self.assertIn(
+                    "<|im_start|>system\nCall the Read tool in this response.", prompts[0]
+                )
+                end = prompts[0].index("</tool_response>")
+                self.assertTrue(prompts[1].startswith(prompts[0][:end]))
+
+    async def test_a_template_refusing_the_turn_gets_a_system_message(self):
+        body = {"tools": [READ], "messages": TOOL_TURN, "tool_choice": {"type": "any"}}
+        prompt = await messages_prompt(body, STRICT_TEMPLATE)
+        self.assertIn("<|user|>read x<|end|>", prompt)
+        self.assertTrue(
+            prompt.endswith(
+                "<|tool|>X<|end|><|system|>Call one of the available tools in this response."
+                "<|end|><|assistant|>"
+            )
+        )
 
 
 class AccumulatorTests(unittest.TestCase):
@@ -718,6 +833,145 @@ class AccumulatorTests(unittest.TestCase):
         starts = [e for e in events if e["type"] == "content_block_start"]
         self.assertEqual(len(starts), 1)
 
+    def reply(self, choice, events, generation=None, tools=(READ, WRITE)):
+        data = request(tools=list(tools), tool_choice=choice)
+        _, toolset = adapt_request(data)
+        return self.run_packets(
+            MessagesAccumulator(data, toolset, "m", 1), [packet(events)], generation or finish()
+        )
+
+    def tool_uses(self, events):
+        names = [
+            e["content_block"]["name"]
+            for e in events
+            if e.get("content_block", {}).get("type") == "tool_use"
+        ]
+        inputs = [
+            json.loads(e["delta"]["partial_json"])
+            for e in events
+            if e.get("delta", {}).get("type") == "input_json_delta"
+        ]
+        return list(zip(names, inputs))
+
+    def test_forced_choice_without_a_call_fails(self):
+        # The instruction makes the call likely, not certain: a reply without it
+        # fails rather than coming back as if the choice were followed
+        for choice in ({"type": "any"}, {"type": "tool", "name": "Write"}):
+            with self.subTest(choice=choice):
+                with self.assertRaisesRegex(InvalidModelOutput, "but the model called none"):
+                    self.reply(choice, [(CONTENT, "I'd rather not.")])
+        # A reply cut off by the token limit keeps its max_tokens
+        events = self.reply({"type": "any"}, [(CONTENT, "I'd")], finish(finish_reason="length"))
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "max_tokens")
+
+    def test_call_to_another_tool_than_named_fails(self):
+        with self.assertRaisesRegex(InvalidModelOutput, "named Write, but the model called Read"):
+            self.reply(
+                {"type": "tool", "name": "Write"}, [(TOOL, tool_text("Read", {"path": "a"}))]
+            )
+
+    def test_any_accepts_only_the_request_tools(self):
+        grep = tool_text("Grep", {"pattern": "a"})
+        events = self.reply({"type": "any"}, [(TOOL, grep + tool_text("Read", {"path": "a"}))])
+        self.assertEqual(self.tool_uses(events), [("Read", {"path": "a"})])
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
+        with self.assertRaisesRegex(
+            InvalidModelOutput, "any of Read, Write, but the model called Grep"
+        ):
+            self.reply({"type": "any"}, [(TOOL, grep)])
+        # With auto, the client answers a call to a tool it lacks with an error result
+        events = self.reply({"type": "auto"}, [(TOOL, grep)])
+        self.assertEqual(self.tool_uses(events), [("Grep", {"pattern": "a"})])
+
+    def test_named_choice_returns_only_its_calls(self):
+        # As on the first-party API, a forced choice asks for at least one call;
+        # calls to other tools are dropped, and the named tool may be called again
+        first = {"file_path": "a", "content": "1"}
+        second = {"file_path": "b", "content": "2"}
+        text = (
+            tool_text("Read", {"path": "a"})
+            + tool_text("Write", first)
+            + tool_text("Write", second)
+        )
+        with patch.object(messages_input.xlogger, "warning") as warning:
+            events = self.reply(
+                {"type": "tool", "name": "Write"}, [(CONTENT, "Writing."), (TOOL, text)]
+            )
+        self.assertEqual(self.tool_uses(events), [("Write", first), ("Write", second)])
+        self.assertIn("the calls to Read", warning.call_args.args[0])
+        texts = [
+            e["delta"]["text"] for e in events if e.get("delta", {}).get("type") == "text_delta"
+        ]
+        self.assertEqual(texts, ["Writing."])
+        # disable_parallel_tool_use makes it exactly one
+        choice = {"type": "tool", "name": "Write", "disable_parallel_tool_use": True}
+        events = self.reply(choice, [(TOOL, text)])
+        self.assertEqual(self.tool_uses(events), [("Write", first)])
+
+    def test_calls_left_out_are_not_validated(self):
+        # A call that is never run can't fail the reply
+        write = {"file_path": "a", "content": "1"}
+        events = self.reply(
+            {"type": "tool", "name": "Write"},
+            [(TOOL, tool_text("Read", {"file": "x"}) + tool_text("Write", write))],
+            tools=({**READ, "strict": True}, WRITE),
+        )
+        self.assertEqual(self.tool_uses(events), [("Write", write)])
+
+    def hermes_reply(self, choice, text, tools=(READ, WRITE), tool_format="hermes"):
+        data = request(tools=list(tools), tool_choice=choice)
+        _, toolset = adapt_request(data)
+        accumulator = MessagesAccumulator(data, toolset, "m", 1)
+        accumulator.start()
+        accumulator.consume(
+            {"events": [(TOOL, text)], "generation": {}, "tool_format": tool_format}
+        )
+        return accumulator.finish(finish())
+
+    def test_malformed_call_left_out_in_one_wrapper(self):
+        # Kimi writes every call in one section; its parser names both
+        write = {"file_path": "a", "content": "1"}
+        text = (
+            "<|tool_calls_section_begin|>"
+            "<|tool_call_begin|>functions.Read:0<|tool_call_argument_begin|>[]<|tool_call_end|>"
+            "<|tool_call_begin|>functions.Write:1<|tool_call_argument_begin|>"
+            + json.dumps(write)
+            + "<|tool_call_end|><|tool_calls_section_end|>"
+        )
+        events = self.hermes_reply({"type": "tool", "name": "Write"}, text, tool_format="kimi")
+        self.assertEqual(self.tool_uses(events), [("Write", write)])
+
+    def test_malformed_call_left_out_doesnt_fail_the_reply(self):
+        # Hermes arguments must be an object; the call to Read is never run
+        write = {"file_path": "a", "content": "1"}
+        bad_read = '<tool_call>{"name": "Read", "arguments": []}</tool_call>'
+        good_write = f"<tool_call>{json.dumps({'name': 'Write', 'arguments': write})}</tool_call>"
+        named = {"type": "tool", "name": "Write"}
+        events = self.hermes_reply(named, bad_read + good_write)
+        self.assertEqual(self.tool_uses(events), [("Write", write)])
+        # Nor does one after the first with parallel tool use disabled
+        single = {"type": "auto", "disable_parallel_tool_use": True}
+        events = self.hermes_reply(single, good_write + bad_read)
+        self.assertEqual(self.tool_uses(events), [("Write", write)])
+
+    def test_malformed_call_that_would_go_out_fails(self):
+        write = {"file_path": "a", "content": "1"}
+        bad_read = '<tool_call>{"name": "Read", "arguments": []}</tool_call>'
+        good_write = f"<tool_call>{json.dumps({'name': 'Write', 'arguments': write})}</tool_call>"
+        nameless = '<tool_call>{"arguments": {}}</tool_call>'
+        for choice, text in (
+            ({"type": "any"}, bad_read + good_write),  # Read is allowed too
+            ({"type": "auto"}, bad_read + good_write),
+            ({"type": "auto", "disable_parallel_tool_use": True}, bad_read + good_write),
+            ({"type": "tool", "name": "Write"}, nameless + good_write),  # it might be Write
+        ):
+            with self.subTest(choice=choice, text=text):
+                with self.assertRaisesRegex(InvalidModelOutput, "invalid tool call"):
+                    self.hermes_reply(choice, text)
+        # A malformed call to another tool alone doesn't follow the choice either
+        with self.assertRaisesRegex(InvalidModelOutput, "named Write, but the model called Read"):
+            self.hermes_reply({"type": "tool", "name": "Write"}, bad_read)
+
     def test_bare_argument_values_keep_declared_types(self):
         """Formats that write values as bare text are parsed with the declared types:
         a JSON file's content or the command "true" must stay strings."""
@@ -882,6 +1136,61 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(message["stop_reason"], "end_turn")
                 self.assertEqual(message["content"], [{"type": "text", "text": "Sure. " + call}])
 
+    async def test_unfollowed_tool_choice_fails(self):
+        prompts = []
+        generate = self.container.stream_generate
+
+        def capture(request_id, prompt, *args, **kwargs):
+            prompts.append(prompt)
+            return generate(request_id, prompt, *args, **kwargs)
+
+        self.container.stream_generate = capture
+        body = self.body(tools=[READ], tool_choice={"type": "any"})
+        self.container.chunks = [{"text": "No tools today."}, finish()]
+        response = await self.client.post("/v1/messages", json=body)
+        self.assertIn("Call one of the available tools in this response.", prompts[0])
+        self.assertEqual(response.status_code, 500)
+        error = response.json()["error"]
+        self.assertEqual(error["type"], "api_error")
+        self.assertEqual(error["message"], "tool_choice any of Read, but the model called none")
+
+        # A stream has sent the text so far; the error is its last event
+        self.container.chunks = [{"text": "No tools today."}, finish()]
+        streamed = await self.client.post("/v1/messages", json=body | {"stream": True})
+        events = sse_events(streamed.text)
+        texts = [
+            e["delta"]["text"] for e in events if e.get("delta", {}).get("type") == "text_delta"
+        ]
+        self.assertEqual("".join(texts), "No tools today.")
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("but the model called none", events[-1]["error"]["message"])
+
+    async def test_forced_choice_drops_default_text_constraints(self):
+        # A sampler default that only allows "done" would refuse the call on every try
+        seen = []
+        generate = self.container.stream_generate
+
+        def capture(request_id, prompt, params, *args, **kwargs):
+            seen.append((params.regex_pattern, params.grammar_string))
+            return generate(request_id, prompt, params, *args, **kwargs)
+
+        self.container.stream_generate = capture
+        grammar = 'root ::= "done"'
+        defaults = {
+            "regex_pattern": {"override": "done", "force": False},
+            "grammar_string": {"override": grammar, "force": False},
+        }
+        forced = {"regex_pattern": {"override": "done", "force": True}}
+        for overrides, choice in ((defaults, "any"), (defaults, "auto"), (forced, "any")):
+            self.container.chunks = [{"text": tool_text("Read", {"path": "x"})}, finish()]
+            with server_overrides(overrides):
+                response = await self.client.post(
+                    "/v1/messages", json=self.body(tools=[READ], tool_choice={"type": choice})
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+        # A constraint the server forces stays, as in chat completions
+        self.assertEqual(seen, [(None, None), ("done", grammar), ("done", None)])
+
     async def test_auth_error_shape(self):
         app = make_app()
         app.dependency_overrides.clear()
@@ -915,6 +1224,21 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertGreater(response.json()["input_tokens"], 0)
+
+    async def test_count_tokens_counts_the_tool_choice_instruction(self):
+        counts = {}
+        for choice in ("auto", "any"):
+            response = await self.client.post(
+                "/v1/messages/count_tokens",
+                json={
+                    "model": "test-model",
+                    "tools": [READ],
+                    "tool_choice": {"type": choice},
+                    "messages": [{"role": "user", "content": "one two three"}],
+                },
+            )
+            counts[choice] = response.json()["input_tokens"]
+        self.assertGreater(counts["any"], counts["auto"])
 
     async def test_anthropic_sdk(self):
         try:

@@ -309,6 +309,72 @@ def parse_toolcalls(
         return []
 
 
+# DeepSeek's call and parameter tags. V4's parser reads V4.1's spelling (a
+# space after the token) too, so both dialects accept both
+_DSML_INVOKE = (re.compile(r"<｜DSML｜ ?invoke "), re.compile(r"</｜DSML｜ ?invoke>"))
+_DSML_PARAMETER = (
+    re.compile(r"<｜DSML｜ ?parameter [^>]+>"),
+    re.compile(r"</｜DSML｜ ?parameter>"),
+)
+
+# Formats whose wrapper holds one call each (Qwen's tool_call holds one function)
+_ONE_CALL_WRAPPERS = (hermes, glm4_5, qwen3_coder, gemma4)
+# Formats that write several calls in one wrapper: the tags around each call
+_CALL_TAGS = {
+    deepseek_v4: _DSML_INVOKE,
+    deepseek_v41: _DSML_INVOKE,
+    kimi: (
+        re.compile(re.escape("<|tool_call_begin|>")),
+        re.compile(re.escape("<|tool_call_end|>")),
+    ),
+    minimax_m2: (re.compile(r"<invoke\s"), re.compile(r"</invoke>")),
+    hy3: (
+        re.compile(re.escape("<tool_call:opensource>")),
+        re.compile(re.escape("</tool_call:opensource>")),
+    ),
+}
+
+
+def _count(marker, text: str) -> int:
+    """Occurrences of a tag: a literal string, or a pattern for tags spelled more than one way."""
+
+    return len(marker.findall(text)) if isinstance(marker, re.Pattern) else text.count(marker)
+
+
+def split_toolcalls(tool_calls_str: str, tool_format: str) -> Optional[List[str]]:
+    """
+    The calls in a run of tool call text, each as a text the format's parser
+    reads alone, so that a malformed call can be told from the others. None
+    for a format whose calls aren't told apart here, or when text other than
+    whitespace lies outside the calls.
+    """
+
+    parser = _get_parser(tool_format)
+    if parser not in _ONE_CALL_WRAPPERS and parser not in _CALL_TAGS:
+        return None
+    start, end = parser.TOOLCALL_START, parser.TOOLCALL_END
+    wrapper = re.compile(re.escape(start) + "(.*?)" + re.escape(end), re.DOTALL)
+    if wrapper.sub("", tool_calls_str).strip():
+        return None
+
+    calls = []
+    for match in wrapper.finditer(tool_calls_str):
+        if parser in _ONE_CALL_WRAPPERS:
+            calls.append(match.group(0))
+            continue
+        opening, closing = _CALL_TAGS[parser]
+        call = re.compile(f"{opening.pattern}.*?{closing.pattern}", re.DOTALL)
+        inner = match.group(1)
+        found = call.findall(inner)
+        if not found or call.sub("", inner).strip():
+            return None
+        if len(found) == 1:
+            calls.append(match.group(0))
+        else:
+            calls += [f"{start}\n{text}\n{end}" for text in found]
+    return calls or None
+
+
 def _validate_complete_calls(text, parser, calls):
     """Reject partial parses; legacy chat parsers intentionally tolerate malformed calls."""
     if not calls:
@@ -319,7 +385,8 @@ def _validate_complete_calls(text, parser, calls):
     markers = {
         qwen3_coder: ("<function=", "</function>"),
         minimax_m2: ("<invoke ", "</invoke>"),
-        deepseek_v4: ("<｜DSML｜invoke ", "</｜DSML｜invoke>"),
+        deepseek_v4: _DSML_INVOKE,
+        deepseek_v41: _DSML_INVOKE,
         muse_glimmer: ("<atem:invoke ", "</atem:invoke>"),
         hy3: ("<tool_call:opensource>", "</tool_call:opensource>"),
         glm4_5: ("<tool_call>", "</tool_call>"),
@@ -330,7 +397,7 @@ def _validate_complete_calls(text, parser, calls):
     }
     if parser in markers:
         opening, closing = markers[parser]
-        if text.count(opening) != len(calls) or text.count(closing) != len(calls):
+        if _count(opening, text) != len(calls) or _count(closing, text) != len(calls):
             raise ValueError("Tool parser could not consume every call")
     if parser is qwen3_coder and text.count(start) != len(calls):
         raise ValueError("Malformed Qwen tool call wrapper")
@@ -356,7 +423,8 @@ def _validate_complete_calls(text, parser, calls):
     parameter_tags = {
         qwen3_coder: (r"<parameter=[^>]+>", "</parameter>"),
         minimax_m2: (r"<parameter [^>]+>", "</parameter>"),
-        deepseek_v4: (r"<｜DSML｜parameter [^>]+>", "</｜DSML｜parameter>"),
+        deepseek_v4: _DSML_PARAMETER,
+        deepseek_v41: _DSML_PARAMETER,
         muse_glimmer: (r"<atem:parameter [^>]+>", "</atem:parameter>"),
         glm4_5: (r"<arg_key>", "</arg_key>"),
         hy3: (r"<arg_key:opensource>", "</arg_key:opensource>"),
@@ -364,7 +432,7 @@ def _validate_complete_calls(text, parser, calls):
     if parser in parameter_tags:
         opening, closing = parameter_tags[parser]
         count = len(re.findall(opening, text))
-        if count != text.count(closing) or count != sum(
+        if count != _count(closing, text) or count != sum(
             len(json.loads(call.function.arguments)) for call in calls
         ):
             raise ValueError("Malformed or duplicate tool parameters")

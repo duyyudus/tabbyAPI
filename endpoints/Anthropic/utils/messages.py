@@ -7,11 +7,12 @@ from uuid import uuid4
 import anyio
 
 from common.logger import xlogger
+from endpoints.Anthropic.utils.messages_input import UnparsedCall
 from endpoints.Anthropic.utils.signature import reasoning_signature
 from endpoints.OAI.utils.chat_completion import _resolve_start_in_reasoning, iter_generation_events
 from endpoints.OAI.utils.responses_input import InvalidModelOutput
 from endpoints.OAI.utils.stream_parser import CONTENT, REASONING, TOOL
-from endpoints.OAI.utils.tools import parse_toolcalls
+from endpoints.OAI.utils.tools import parse_toolcalls, split_toolcalls
 
 
 CANCELLED = "Generation was cancelled before it finished"
@@ -174,6 +175,32 @@ class MessagesAccumulator:
 
         return self.replay([(channel, text, []) for channel, text in self.segments])
 
+    def parse_calls(self, text):
+        """
+        The calls in a run of tool text, parsed strictly. If the run fails as a
+        whole, its calls are parsed one by one where the format tells them apart,
+        and those that fail stand in as UnparsedCall: they fail the reply only if
+        they would go out, so a malformed call the tool choice leaves out can't
+        fail a valid one.
+        """
+
+        tool_format, param_types = self.tool_format, self.tools.param_types
+        try:
+            return parse_toolcalls(text, tool_format, param_types, strict=True)
+        except Exception as exc:
+            error = exc
+        calls = []
+        for call_text in split_toolcalls(text, tool_format) or []:
+            try:
+                calls += parse_toolcalls(call_text, tool_format, param_types, strict=True)
+            except Exception as exc:
+                names = [c.function.name for c in parse_toolcalls(call_text, tool_format)]
+                calls.append(UnparsedCall(names, exc))
+        if not any(isinstance(call, UnparsedCall) for call in calls):
+            # No single call to put the failure on
+            raise InvalidModelOutput(f"The model produced an invalid tool call: {error}") from error
+        return calls
+
     def finish(self, generation):
         if generation.get("eos_reason") == "loop_detected":
             raise InvalidModelOutput("Generation was stopped by loop detection")
@@ -182,27 +209,30 @@ class MessagesAccumulator:
             raise InvalidModelOutput(CANCELLED)
         limited = generation.get("finish_reason") == "length"
         parsed = []
-        calls = []
         for channel, text in self.segments:
             found = []
             if channel == TOOL and not limited:
                 # A token-limit stop may truncate a call, which is never released.
-                try:
-                    found = parse_toolcalls(
-                        text, self.tool_format, self.tools.param_types, strict=True
-                    )
-                    self.tools.validate_calls(found)
-                except Exception as exc:
-                    raise InvalidModelOutput(
-                        f"The model produced an invalid tool call: {exc}"
-                    ) from exc
-                if not self.tools.parallel and len(calls) + len(found) > 1:
-                    xlogger.warning("Dropping extra tool calls: parallel tool use is disabled")
-                    found = found[: max(0, 1 - len(calls))]
-                calls += found
+                found = self.parse_calls(text)
             parsed.append((channel, text, found))
+
+        # The calls that go out: those a forced tool_choice allows, then the first
+        # alone with parallel tool use disabled. A call left out is never run, so
+        # only the others are validated
+        calls = self.tools.chosen_calls([call for _, _, found in parsed for call in found])
+        try:
+            self.tools.validate_calls(calls)
+        except Exception as exc:
+            raise InvalidModelOutput(f"The model produced an invalid tool call: {exc}") from exc
+        parsed = [
+            (channel, text, [call for call in found if any(call is c for c in calls)])
+            for channel, text, found in parsed
+        ]
         if self.tools.required and not calls and not limited:
-            xlogger.warning("tool_choice required a tool call, but the model made none")
+            # A reply cut off by the token limit keeps its max_tokens
+            raise InvalidModelOutput(
+                f"tool_choice {self.tools.choice_text()}, but the model called none"
+            )
 
         events = self.replay(parsed)
         events += self.close_block()

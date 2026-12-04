@@ -23,7 +23,7 @@ from endpoints.Anthropic.utils.messages import (
 )
 from endpoints.Anthropic.utils.messages_input import MessagesRequestError, adapt_request
 from endpoints.OAI.responses_router import describe_validation_error
-from endpoints.OAI.utils.chat_completion import apply_chat_template
+from endpoints.OAI.utils.chat_completion import apply_chat_template, release_text_constraints
 from endpoints.OAI.utils.common_ import load_inline_model
 from endpoints.OAI.utils.tools import is_supported_format
 
@@ -102,12 +102,15 @@ async def messages_request(request: Request, data: MessagesRequest):
     if container.prompt_template is None:
         raise MessagesRequestError("The loaded model requires a chat template")
     params, tools = adapt_request(data, vision=container.use_vision)
+    # A forced call must not meet a text grammar from the sampler defaults
+    release_text_constraints(params, forced=tools.required)
     # Tools the model may call need a parser for its call format
     if tools.allowed and not (
         container.harmony or container.muse_glimmer or is_supported_format(container.tool_format)
     ):
         raise MessagesRequestError("tools: Configure a supported tool_format for this model")
-    prompt, embeddings = await apply_chat_template(params)
+    # tool_choice's instruction goes where the template keeps the history as it was
+    prompt, embeddings = await apply_chat_template(params, tools.instruction)
     model.check_context_length(prompt, params, embeddings)
     input_tokens = count_prompt_tokens(prompt, embeddings)
     disconnect = DisconnectHandler(request, "messages")
@@ -149,6 +152,6 @@ async def count_tokens_request(data: CountTokensRequest):
     container = model.container
     if container.prompt_template is None:
         raise MessagesRequestError("The loaded model requires a chat template")
-    params, _ = adapt_request(data, vision=container.use_vision)
-    prompt, embeddings = await apply_chat_template(params)
+    params, tools = adapt_request(data, vision=container.use_vision)
+    prompt, embeddings = await apply_chat_template(params, tools.instruction)
     return {"input_tokens": count_prompt_tokens(prompt, embeddings)}

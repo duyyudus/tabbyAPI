@@ -693,19 +693,25 @@ def forced_tool_choice(choice) -> bool:
     return choice == "required" or isinstance(choice, NamedToolChoice)
 
 
-def release_text_constraints(data: ChatCompletionRequest):
+def release_text_constraints(data: ChatCompletionRequest, forced: Optional[bool] = None):
     """
     Under a forced tool_choice the reply is a tool call, which an output
     constraint for text would make impossible: a JSON grammar refuses the
     tool tag, and a retry meets the same grammar. As in the OpenAI API, where
-    response_format governs text replies, none is applied then.
+    response_format governs text replies, none is applied then, whether the
+    request or a sampler default sets it.
 
     A constraint the server forces (a sampler override with force) stays, as
     forced overrides do: whether it leaves room for the call depends on the
     grammar, and if it doesn't, the reply fails as not following the choice.
+
+    forced says whether the choice forces a call; by default it is read from
+    data.tool_choice (the Messages API, which checks calls itself, passes it).
     """
 
-    if not forced_tool_choice(data.tool_choice):
+    if forced is None:
+        forced = forced_tool_choice(data.tool_choice)
+    if not forced:
         return
     dropped = [
         name
@@ -742,12 +748,18 @@ async def _with_turn_instruction(data: ChatCompletionRequest, text: str) -> list
 
     Some templates render the turns before the latest user message
     differently, as Qwen's with preserve_thinking false and GLM's with
-    clear_thinking drop their reasoning. An added message would then change
-    the history before it, so it is added only where the rendered history
-    stays the same; otherwise the instruction goes at the end of the latest
-    user message, which leaves the turns as they were. With no user message
-    to take it and a template that refuses the added one, the prompt goes
-    without it: a forced choice is still checked on the reply.
+    clear_thinking drop their reasoning, and some refuse a user message
+    after tool results. An added message is used only where the rendered
+    history stays the same: a user message, or else a system message, which
+    templates don't count as a new query. Failing both, the instruction goes
+    at the end of the latest user message: the prompt from there then
+    changes with the choice, so a request with another choice reuses the
+    cache only up to that message. It never goes inside a tool result, where
+    models take it for tool output: a named choice there was followed in 6 of
+    24 tries by Qwen 3.8 and 1 of 8 by DeepSeek V4.1, against 22 of 24 and 8
+    of 8 as a system message. With no user message, a template that takes
+    an added one gets it though the history renders differently; otherwise
+    the prompt goes without: a forced choice is still checked on the reply.
     """
 
     messages = data.messages
@@ -756,17 +768,14 @@ async def _with_turn_instruction(data: ChatCompletionRequest, text: str) -> list
     if previous is not None and previous.role == "user":
         return messages[: index - 1] + [_append_instruction(previous, text)] + messages[index:]
 
-    added = messages[:index] + [ChatCompletionMessage(role="user", content=text)] + messages[index:]
-    latest = next((i for i in range(index - 1, -1, -1) if messages[i].role == "user"), None)
-
     history_vars = {**data.template_vars, "add_generation_prompt": False}
 
     async def probe(probe_messages):
         try:
-            text, _, _ = await format_messages_with_template(
+            rendered, _, _ = await format_messages_with_template(
                 probe_messages, history_vars, embed_images=False
             )
-            return text
+            return rendered
         except Exception:
             # The template refuses this turn sequence, perhaps a user message
             # after tool results
@@ -774,27 +783,37 @@ async def _with_turn_instruction(data: ChatCompletionRequest, text: str) -> list
 
     # With no history before it (a continued reply alone) there is none to keep
     history = await probe(messages[:index]) if index else ""
-    extended = await probe(added[: index + 1])
-    if extended is not None and history is not None and extended.startswith(history):
-        return added
-    if latest is None:
-        if extended is not None:
-            return added
-        # Nowhere the template takes it, as in a history trimmed to tool
-        # results: the prompt goes without, and the reply is still checked
-        xlogger.warning(
-            "The template refuses a user message after this history, which has no earlier "
-            "one to take the tool_choice instruction; the prompt goes without it"
+    added = {}
+    for role in ("user", "system"):
+        added[role] = (
+            messages[:index] + [ChatCompletionMessage(role=role, content=text)] + messages[index:]
         )
-        return messages
+        extended = await probe(added[role][: index + 1])
+        if extended is not None and history is not None and extended.startswith(history):
+            return added[role]
+        if role == "user":
+            takes_user = extended is not None
 
-    xlogger.debug(
-        "The template refuses or renders the history differently with another user "
-        "message; the tool_choice instruction goes at the end of the latest one instead"
+    latest = next((i for i in range(index - 1, -1, -1) if messages[i].role == "user"), None)
+    if latest is not None:
+        xlogger.debug(
+            "The template refuses or renders the history differently with the tool_choice "
+            "instruction after it; the instruction goes at the end of the latest user message"
+        )
+        return (
+            messages[:latest]
+            + [_append_instruction(messages[latest], text)]
+            + messages[latest + 1 :]
+        )
+    if takes_user:
+        return added["user"]
+    # Nowhere the template takes it: the prompt goes without, and the reply
+    # is still checked
+    xlogger.warning(
+        "The template refuses a user message after this history, which has no earlier "
+        "one to take the tool_choice instruction; the prompt goes without it"
     )
-    return (
-        messages[:latest] + [_append_instruction(messages[latest], text)] + messages[latest + 1 :]
-    )
+    return messages
 
 
 # Between a user message and an instruction appended to it, as in the Messages API
@@ -807,7 +826,8 @@ async def apply_chat_template(data: ChatCompletionRequest, turn_instruction: Opt
     Template stop strings can be overriden by sampler overrides if force is true.
 
     turn_instruction, when given, is added to the prompt for this reply alone
-    (see _with_turn_instruction): the chat endpoints apply tool_choice with it.
+    (see _with_turn_instruction): the chat and Messages endpoints apply
+    tool_choice with it.
     """
 
     normalize_message_roles(data)

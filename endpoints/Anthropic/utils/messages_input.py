@@ -22,6 +22,7 @@ from endpoints.Anthropic.utils.signature import signature_reasoning
 from endpoints.OAI.types.chat_completion import ChatCompletionRequest
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.responses_input import (
+    InvalidModelOutput,
     ResponseRequestError,
     schema_validator,
     warn_ignored_tools,
@@ -54,6 +55,22 @@ def _schema_validator(schema):
 
 def _droppable(block):
     return block.type in DROPPED_BLOCKS or block.type.endswith("_tool_result")
+
+
+class UnparsedCall:
+    """
+    A call in the reply that failed strict parsing, standing in for it while the
+    calls that go out are chosen (ToolSet.chosen_calls). names are the tools a
+    lenient parse finds it calling, if any.
+    """
+
+    def __init__(self, names, error):
+        self.names = names
+        self.error = error
+
+
+def _call_names(call):
+    return call.names if isinstance(call, UnparsedCall) else [call.function.name]
 
 
 class ToolSet:
@@ -94,10 +111,12 @@ class ToolSet:
         # Every tool stays in the prompt whatever tool_choice says: tools render first,
         # so dropping some would change the prompt from its start and defeat the prefix
         # cache, and a model that can't see the tools invents some. tool_choice is
-        # applied by a one-turn instruction at the end and by the checks on the output.
+        # applied by a one-turn instruction, which apply_chat_template places after the
+        # final user message, and by the checks on the output (chosen_calls).
         choice = data.tool_choice
         self.parallel = not (choice and choice.disable_parallel_tool_use)
         self.required = choice is not None and choice.type in ("any", "tool")
+        self.named = choice.name if choice is not None and choice.type == "tool" else None
         self.allowed = set(self.tools)
         self.instruction = None
         if choice is not None and choice.type == "none":
@@ -115,6 +134,60 @@ class ToolSet:
             self.instruction = "Call one of the available tools in this response."
         if self.required and not self.allowed:
             raise MessagesRequestError("tool_choice: requires at least one tool")
+
+    def chosen_calls(self, calls):
+        """
+        The calls that go out, in order. Under a forced tool_choice (any, or a named
+        tool), those to the tools it allows: the named one, or any declared tool. As on
+        the first-party API, a forced choice asks for at least one call, and with
+        disable_parallel_tool_use only the first goes out. Calls to other tools are
+        dropped, so the client never runs a tool it didn't choose; a reply whose calls
+        are all to other tools fails, as the instruction makes the choice likely, not
+        certain.
+
+        A call that failed strict parsing (UnparsedCall) fails the reply if it would go
+        out, or if what it calls can't be told; one left out is dropped like the
+        others, as it is never run.
+        """
+
+        kept = calls
+        if self.required:
+            kept = [call for call in calls if self._allows(call)]
+            if calls and not kept:
+                names = ", ".join(name for call in calls for name in _call_names(call))
+                raise InvalidModelOutput(
+                    f"tool_choice {self.choice_text()}, but the model called {names}"
+                )
+            if len(kept) < len(calls):
+                dropped = [
+                    name
+                    for call in calls
+                    if not any(call is k for k in kept)
+                    for name in _call_names(call)
+                ]
+                xlogger.warning(
+                    f"Dropping the calls to {', '.join(dropped)}, as tool_choice "
+                    + self.choice_text()
+                )
+        if not self.parallel and len(kept) > 1:
+            xlogger.warning("Dropping extra tool calls: parallel tool use is disabled")
+            kept = kept[:1]
+        for call in kept:
+            if isinstance(call, UnparsedCall):
+                raise InvalidModelOutput(
+                    f"The model produced an invalid tool call: {call.error}"
+                ) from call.error
+        return kept
+
+    def _allows(self, call):
+        names = _call_names(call)
+        # A malformed call that names no tool might be one the choice allows
+        return not names or any(name in self.allowed for name in names)
+
+    def choice_text(self):
+        if self.named:
+            return f"named {self.named}"
+        return "any of " + ", ".join(sorted(self.allowed))
 
     def validate_calls(self, calls):
         """Raise if a parsed call cannot be released to the client."""
@@ -389,29 +462,6 @@ def adapt_messages(data, vision):
     return messages, prefill
 
 
-def add_turn_instruction(messages, prefill, text):
-    """
-    Give an instruction for this response only, after everything the client will send
-    again, so the prompt up to it (tools, system prompt, history) is unchanged and its
-    cache is reused: appended to the final user turn, or added as one. A continued
-    assistant message stays last.
-    """
-
-    index = len(messages) - 1 if prefill else len(messages)
-    previous = messages[index - 1] if index > 0 else None
-    if previous is not None and previous["role"] == "user":
-        content = previous["content"]
-        if isinstance(content, str):
-            previous["content"] = content + BLOCK_SEPARATOR + text
-        else:
-            previous["content"] = content + [
-                {"type": "text", "text": BLOCK_SEPARATOR},
-                {"type": "text", "text": text},
-            ]
-    else:
-        messages.insert(index, {"role": "user", "content": text})
-
-
 def adapt_request(data, vision=False):
     """Build the internal chat request plus the tool policy used to check model output."""
 
@@ -446,9 +496,6 @@ def adapt_request(data, vision=False):
         params["reasoning_budget_tokens"] = thinking.budget_tokens
     if config is not None and config.effort is not None:
         params["reasoning_effort"] = EFFORTS[config.effort]
-
-    if tools.instruction:
-        add_turn_instruction(messages, prefill, tools.instruction)
 
     chat = ChatCompletionRequest(
         messages=messages,

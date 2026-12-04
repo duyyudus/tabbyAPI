@@ -400,23 +400,41 @@ class TemplateHistoryTests(unittest.IsolatedAsyncioTestCase):
     user message after tool results would drop it.
     """
 
-    async def render(self, preserve, choice):
+    async def render(self, preserve, choice, messages=TOOL_FOLLOW_UP):
         mc = template_container()
         mc.prompt_template = PromptTemplate("qwen", QWEN_TEMPLATE)
         kwargs = {} if preserve is None else {"preserve_thinking": preserve}
-        data = request(messages=TOOL_FOLLOW_UP, tool_choice=choice, chat_template_kwargs=kwargs)
+        data = request(messages=messages, tool_choice=choice, chat_template_kwargs=kwargs)
         with patch.object(model, "container", mc):
             prompt, _ = await apply_chat_template(data, tool_choice_instruction(data))
         return prompt, data
 
     async def test_reasoning_stays_when_the_template_would_drop_it(self):
+        # A system message after the tool results isn't a new query, so the
+        # reasoning stays, and the instruction still comes after the turns
         prompt, data = await self.render(False, "required")
         self.assertIn("I should call the tool.", prompt)
         self.assertIn(
-            "Weather in Paris?\n\nCall one of the available tools in this response.", prompt
+            "</tool_response><|im_end|>\n<|im_start|>system\nCall one of the available tools in "
+            "this response.<|im_end|>",
+            prompt,
         )
         self.assertEqual(prompt.count("<|im_start|>user"), 2)  # the query, and the tool results
         self.assertEqual(data.messages[0].content, "Weather in Paris?")
+
+    async def test_another_choice_keeps_the_cached_history(self):
+        # Switching the named tool changes the prompt only after the tool result
+        for result in ("Sunny", "Sunny\n"):
+            messages = TOOL_FOLLOW_UP[:2] + [{**TOOL_FOLLOW_UP[2], "content": result}]
+            prompts = []
+            for name in ("f", "g"):
+                choice = {"type": "function", "function": {"name": name}}
+                prompt, _ = await self.render(False, choice, messages)
+                prompts.append(prompt)
+            with self.subTest(result=result):
+                self.assertIn("<|im_start|>system\nCall the f tool in this response.", prompts[0])
+                history = prompts[0][: prompts[0].index("</tool_response>")]
+                self.assertTrue(prompts[1].startswith(history))
 
     async def test_a_continued_reply_alone_still_gets_it(self):
         # No history before the instruction: nothing to keep, nothing to probe
@@ -458,35 +476,58 @@ STRICT_TEMPLATE = (
 )
 
 
+# Takes no user or system message after tool results
+STRICTER_TEMPLATE = STRICT_TEMPLATE.replace(
+    "m.role == 'user' and loop.previtem", "m.role in ('user', 'system') and loop.previtem"
+)
+
+
+async def render_with(template, messages, choice):
+    mc = template_container()
+    mc.prompt_template = PromptTemplate("strict", template)
+    data = request(messages=messages, tool_choice=choice)
+    with patch.object(model, "container", mc):
+        prompt, _ = await apply_chat_template(data, tool_choice_instruction(data))
+    return prompt
+
+
 class TemplateRefusalTests(unittest.IsolatedAsyncioTestCase):
-    async def test_instruction_goes_where_the_template_takes_it(self):
-        mc = template_container()
-        mc.prompt_template = PromptTemplate("strict", STRICT_TEMPLATE)
-        prompts = {}
-        for choice in ("auto", "required"):
-            data = request(messages=TOOL_FOLLOW_UP, tool_choice=choice)
-            with patch.object(model, "container", mc):
-                prompts[choice], _ = await apply_chat_template(data, tool_choice_instruction(data))
+    async def test_a_system_message_takes_it(self):
+        # No user message after tool results, so a system message carries it
+        prompt = await render_with(STRICT_TEMPLATE, TOOL_FOLLOW_UP, "required")
+        self.assertIn("<|user|>Weather in Paris?<|end|>", prompt)
+        self.assertTrue(
+            prompt.endswith(
+                "<|tool|>Sunny<|end|><|system|>Call one of the available tools in this "
+                "response.<|end|><|assistant|>"
+            )
+        )
+
+    async def test_otherwise_the_latest_user_message_does(self):
+        # Never the tool result, where models take it for tool output
+        prompt = await render_with(STRICTER_TEMPLATE, TOOL_FOLLOW_UP, "required")
         self.assertIn(
             "<|user|>Weather in Paris?\n\nCall one of the available tools in this response.<|end|>",
-            prompts["required"],
+            prompt,
         )
-        self.assertTrue(prompts["required"].endswith("<|tool|>Sunny<|end|><|assistant|>"))
+        self.assertTrue(prompt.endswith("<|tool|>Sunny<|end|><|assistant|>"))
 
 
 class TrimmedHistoryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_refused_everywhere_the_prompt_goes_without(self):
+    async def test_a_system_message_takes_it(self):
         # Only a tool call and its result: no user message to take the instruction
-        mc = template_container()
-        mc.prompt_template = PromptTemplate("strict", STRICT_TEMPLATE)
+        prompt = await render_with(STRICT_TEMPLATE, TOOL_FOLLOW_UP[1:], "required")
+        self.assertTrue(
+            prompt.endswith(
+                "<|system|>Call one of the available tools in this response.<|end|><|assistant|>"
+            )
+        )
+
+    async def test_refused_everywhere_the_prompt_goes_without(self):
         prompts = {}
         with patch.object(cc.xlogger, "warning") as warning:
             for choice in ("auto", "required"):
-                data = request(messages=TOOL_FOLLOW_UP[1:], tool_choice=choice)
-                with patch.object(model, "container", mc):
-                    prompts[choice], _ = await apply_chat_template(
-                        data, tool_choice_instruction(data)
-                    )
+                prompts[choice] = await render_with(STRICTER_TEMPLATE, TOOL_FOLLOW_UP[1:], choice)
         self.assertEqual(prompts["required"], prompts["auto"])
         self.assertTrue(any("goes without it" in str(c.args[0]) for c in warning.call_args_list))
 

@@ -1,9 +1,10 @@
-"""Strict tool-call validation for the Hermes, Kimi, OLMo 3 and LFM2 parsers."""
+"""Strict tool-call validation for the Hermes, Kimi, OLMo 3 and LFM2 parsers, and
+splitting a run of calls into calls parsed alone."""
 
 import json
 import unittest
 
-from endpoints.OAI.utils.tools import parse_toolcalls
+from endpoints.OAI.utils.tools import parse_toolcalls, split_toolcalls
 
 
 def hermes_call(body):
@@ -142,3 +143,120 @@ class Lfm2StrictTests(StrictParseMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def dsml_invoke(space, name, value):
+    return (
+        f'<｜DSML｜{space}invoke name="{name}">\n'
+        f'<｜DSML｜{space}parameter name="path" string="true">{value}</｜DSML｜{space}parameter>\n'
+        f"</｜DSML｜{space}invoke>"
+    )
+
+
+# Two calls in each format split_toolcalls tells apart
+TWO_CALLS = {
+    "hermes": hermes_call('{"name": "Read", "arguments": {"path": "a"}}')
+    + "\n"
+    + hermes_call('{"name": "Write", "arguments": {"path": "b"}}'),
+    "glm4_5": "<tool_call>Read<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>"
+    "<tool_call>Write<arg_key>path</arg_key><arg_value>b</arg_value></tool_call>",
+    "qwen3_coder": "<tool_call>\n<function=Read>\n<parameter=path>\na\n</parameter>\n"
+    "</function>\n</tool_call>\n<tool_call>\n<function=Write>\n<parameter=path>\nb\n"
+    "</parameter>\n</function>\n</tool_call>",
+    "deepseek_v4": "<｜DSML｜tool_calls>\n"
+    + dsml_invoke("", "Read", "a")
+    + "\n"
+    + dsml_invoke("", "Write", "b")
+    + "\n</｜DSML｜tool_calls>",
+    "deepseek_v41": "<｜DSML｜ calls>\n"
+    + dsml_invoke(" ", "Read", "a")
+    + "\n"
+    + dsml_invoke(" ", "Write", "b")
+    + "\n</｜DSML｜ calls>",
+    "kimi": kimi_section(("Read", '{"path": "a"}'), ("Write", '{"path": "b"}')),
+    "minimax_m2": '<minimax:tool_call>\n<invoke name="Read">\n<parameter name="path">a'
+    '</parameter>\n</invoke>\n<invoke name="Write">\n<parameter name="path">b</parameter>\n'
+    "</invoke>\n</minimax:tool_call>",
+    "hy3": "<tool_calls:opensource>\n<tool_call:opensource>Read<tool_sep:opensource>\n"
+    "<arg_key:opensource>path</arg_key:opensource>\n<arg_value:opensource>a"
+    "</arg_value:opensource>\n</tool_call:opensource>\n<tool_call:opensource>Write"
+    "<tool_sep:opensource>\n<arg_key:opensource>path</arg_key:opensource>\n"
+    "<arg_value:opensource>b</arg_value:opensource>\n</tool_call:opensource>\n"
+    "</tool_calls:opensource>",
+    "gemma4": '<|tool_call>call:Read{path:<|"|>a<|"|>}<tool_call|>'
+    '<|tool_call>call:Write{path:<|"|>b<|"|>}<tool_call|>',
+}
+
+
+class SplitTests(unittest.TestCase):
+    """A run of calls splits into texts that each parse, strictly, to one of its calls."""
+
+    def calls(self, text, tool_format):
+        return [
+            (call.function.name, json.loads(call.function.arguments))
+            for call in parse_toolcalls(text, tool_format, strict=True)
+        ]
+
+    def test_each_call_parses_alone(self):
+        for tool_format, text in TWO_CALLS.items():
+            with self.subTest(tool_format=tool_format):
+                parts = split_toolcalls(text, tool_format)
+                self.assertEqual(len(parts), 2)
+                self.assertEqual(
+                    [call for part in parts for call in self.calls(part, tool_format)],
+                    [("Read", {"path": "a"}), ("Write", {"path": "b"})],
+                )
+
+    def test_text_outside_the_calls_is_not_split(self):
+        for tool_format, text in TWO_CALLS.items():
+            with self.subTest(tool_format=tool_format):
+                self.assertIsNone(split_toolcalls(text + " and more", tool_format))
+        # Nor are formats it doesn't tell calls apart in
+        self.assertIsNone(split_toolcalls(olmo3_block('Read(path="a")'), "olmo3"))
+
+
+class DeepSeekStrictTests(unittest.TestCase):
+    """Both DSML dialects get the same checks, in either spelling of the tags."""
+
+    def test_duplicate_parameter_rejected(self):
+        for space, tool_format, wrapper in (
+            ("", "deepseek_v4", "tool_calls"),
+            (" ", "deepseek_v41", " calls"),
+            (" ", "deepseek_v4", "tool_calls"),
+        ):
+            with self.subTest(tool_format=tool_format, space=space):
+                parameter = (
+                    f'<｜DSML｜{space}parameter name="file_path" string="true">{{}}'
+                    f"</｜DSML｜{space}parameter>"
+                )
+                call = (
+                    f'<｜DSML｜{wrapper}>\n<｜DSML｜{space}invoke name="Write">\n'
+                    + parameter.format("a")
+                    + "\n"
+                    + parameter.format("b")
+                    + f"\n</｜DSML｜{space}invoke>\n</｜DSML｜{wrapper}>"
+                )
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    parse_toolcalls(call, tool_format, strict=True)
+                # Without the duplicate, the call parses in this spelling
+                single = call.replace("\n" + parameter.format("b"), "")
+                self.assertEqual(
+                    json.loads(
+                        parse_toolcalls(single, tool_format, strict=True)[0].function.arguments
+                    ),
+                    {"file_path": "a"},
+                )
+
+    def test_unconsumed_call_rejected(self):
+        # A call the parser skips (its name unquoted) must not vanish silently
+        for tool_format in ("deepseek_v4", "deepseek_v41"):
+            with self.subTest(tool_format=tool_format):
+                text = TWO_CALLS["deepseek_v41"].replace(
+                    "\n</｜DSML｜ calls>",
+                    "\n<｜DSML｜ invoke name=Grep>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                )
+                if tool_format == "deepseek_v4":
+                    text = text.replace("｜ calls>", "｜tool_calls>")
+                self.assertEqual(len(parse_toolcalls(text, tool_format)), 2)
+                with self.assertRaises(ValueError):
+                    parse_toolcalls(text, tool_format, strict=True)
