@@ -252,6 +252,216 @@ class OpenRunTests(unittest.TestCase):
                 self.assertEqual([type(c).__name__ for c in calls], ["ToolCall", "UnparsedCall"])
 
 
+# One call per format whose string argument holds the format's own opening tags
+LITERAL = {
+    "hermes": (
+        hermes_call('{"name": "Write", "arguments": {"content": "a <tool_call> b"}}'),
+        "a <tool_call> b",
+    ),
+    "qwen3_coder": (
+        "<tool_call>\n<function=Write>\n<parameter=content>\nsee <tool_call> <function=x> here\n"
+        "</parameter>\n</function>\n</tool_call>",
+        "see <tool_call> <function=x> here",
+    ),
+    "glm4_5": (
+        "<tool_call>Write<arg_key>content</arg_key><arg_value>a <tool_call> b</arg_value></tool_call>",
+        "a <tool_call> b",
+    ),
+    "deepseek_v41": (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="Write">\n<｜DSML｜ parameter name="content" '
+        'string="true">a <｜DSML｜ calls> <｜DSML｜ invoke name="x"> b</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        'a <｜DSML｜ calls> <｜DSML｜ invoke name="x"> b',
+    ),
+    "kimi": (
+        kimi_section(("Write", json.dumps({"content": "a <|tool_call_begin|> b"}))),
+        "a <|tool_call_begin|> b",
+    ),
+    "minimax_m2": (
+        '<minimax:tool_call>\n<invoke name="Write">\n<parameter name="content">a '
+        '<minimax:tool_call> <invoke name="x"> b</parameter>\n</invoke>\n</minimax:tool_call>',
+        'a <minimax:tool_call> <invoke name="x"> b',
+    ),
+    "hy3": (
+        "<tool_calls:opensource>\n<tool_call:opensource>Write<tool_sep:opensource>\n"
+        "<arg_key:opensource>content</arg_key:opensource>\n<arg_value:opensource>a "
+        "<tool_call:opensource> <arg_key:opensource> b</arg_value:opensource>\n"
+        "</tool_call:opensource>\n</tool_calls:opensource>",
+        "a <tool_call:opensource> <arg_key:opensource> b",
+    ),
+    "gemma4": (
+        '<|tool_call>call:Write{content:<|"|>a <|tool_call> b<|"|>}<tool_call|>',
+        "a <|tool_call> b",
+    ),
+}
+
+
+# The tag that closes each format's first value: taken out, the value runs on
+VALUE_ENDS = {
+    "hermes": "</tool_call>",
+    "glm4_5": "</arg_value>",
+    "qwen3_coder": "</parameter>",
+    "gemma4": "<tool_call|>",
+    "deepseek_v4": "</｜DSML｜parameter>",
+    "deepseek_v41": "</｜DSML｜ parameter>",
+    "kimi": "<|tool_call_end|>",
+    "minimax_m2": "</parameter>",
+    "hy3": "</arg_value:opensource>",
+}
+
+
+class LiteralMarkupTests(unittest.TestCase):
+    """A tool may be given markup as input: tags inside a value aren't structure."""
+
+    def test_opening_tags_inside_a_value(self):
+        for tool_format, (text, value) in LITERAL.items():
+            with self.subTest(tool_format=tool_format):
+                calls = parse_toolcalls(text, tool_format, strict=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(json.loads(calls[0].function.arguments), {"content": value})
+
+    def test_both_gemma_string_forms(self):
+        for value in (
+            '"literal <|tool_call> in documentation"',
+            '<|"|>literal <|tool_call> here<|"|>',
+        ):
+            with self.subTest(value=value):
+                text = f"<|tool_call>call:Write{{content:{value}}}<tool_call|>"
+                calls = parse_toolcalls(text, "gemma4", strict=True)
+                self.assertEqual(len(calls), 1)
+                self.assertIn("<|tool_call>", json.loads(calls[0].function.arguments)["content"])
+
+    def test_a_value_that_runs_on_is_counted(self):
+        # A value that never closes: what follows it, the next call included,
+        # must stay visible to the counts
+        for tool_format, text in TWO_CALLS.items():
+            with self.subTest(tool_format=tool_format):
+                end = VALUE_ENDS[tool_format]
+                broken = text.replace(end, "", 1)
+                # Some parsers fail on it themselves (GLM and Hy3 pair keys with
+                # missing values); strict callers take any error as a rejection
+                with self.assertRaises(Exception):
+                    parse_toolcalls(broken, tool_format, strict=True)
+
+    def test_an_unfinished_call_in_a_closed_wrapper(self):
+        # g never closes its parameter or function, but its wrapper is closed
+        # and a valid call to f follows: f alone must not pass for the run
+        text = (
+            "<tool_call>\n<function=g>\n<parameter=a>\nx\n</tool_call>"
+            "<tool_call>\n<function=f>\n<parameter=b>\ny\n</parameter>\n</function>\n</tool_call>"
+        )
+        with self.assertRaises(ValueError):
+            parse_toolcalls(text, "qwen3_coder", strict=True)
+
+    def test_a_malformed_call_cant_hide_the_next_calls_tags(self):
+        # Hermes reads a block's outermost braces, and Kimi skips a call with
+        # no id: either way the malformed call's tags must still count
+        valid_hermes = hermes_call('{"name": "f", "arguments": {"b": 2}}')
+        valid_kimi = (
+            '<|tool_call_begin|>functions.f:1<|tool_call_argument_begin|>{"b": 2}<|tool_call_end|>'
+        )
+        for tool_format, text in (
+            ("hermes", "<tool_call>garbage" + valid_hermes),
+            ("kimi", "<|tool_call_begin|><|tool_call_argument_begin|>garbage" + valid_kimi),
+        ):
+            with self.subTest(tool_format=tool_format):
+                self.assertEqual(len(parse_toolcalls(text, tool_format)), 1)
+                with self.assertRaises(ValueError):
+                    parse_toolcalls(text, tool_format, strict=True)
+
+    def test_a_fenced_hermes_object_keeps_its_markup(self):
+        # The parser takes the outermost braces of a block; markup in the
+        # object they hold is still the tool's input
+        text = hermes_call(
+            '```json\n{"name": "Write", "arguments": {"content": "a <tool_call> b"}}\n```'
+        )
+        calls = parse_toolcalls(text, "hermes", strict=True)
+        self.assertEqual(json.loads(calls[0].function.arguments), {"content": "a <tool_call> b"})
+
+    def test_an_incomplete_tag_in_a_value_is_markup(self):
+        # The parser can't read "<parameter=" with no name as a tag, so it
+        # doesn't make the value look like one that ran on
+        text = (
+            "<tool_call>\n<function=Write>\n<parameter=content>\nliteral <parameter= and "
+            "<tool_call>\n</parameter>\n</function>\n</tool_call>"
+        )
+        calls = parse_toolcalls(text, "qwen3_coder", strict=True)
+        self.assertEqual(
+            json.loads(calls[0].function.arguments),
+            {"content": "literal <parameter= and <tool_call>"},
+        )
+
+    def test_a_value_holding_its_own_opening_tag_is_structure(self):
+        # Such a value can't be told from one that ran on past an unfinished
+        # one, so its tags count, and the call fails as malformed
+        for tool_format, text in (
+            (
+                "qwen3_coder",
+                "<tool_call>\n<function=Write>\n<parameter=content>\nx <parameter=y>\n"
+                "</parameter>\n</function>\n</tool_call>",
+            ),
+            (
+                "deepseek_v41",
+                '<｜DSML｜ calls>\n<｜DSML｜ invoke name="Write">\n<｜DSML｜ parameter name="content" '
+                'string="true">x <｜DSML｜ parameter name="y" string="true"> y</｜DSML｜ parameter>\n'
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+            ),
+        ):
+            with self.subTest(tool_format=tool_format):
+                with self.assertRaises(ValueError):
+                    parse_toolcalls(text, tool_format, strict=True)
+
+
+GEMMA_F = {
+    "json": '<|tool_call>call:f{b:"y"}<tool_call|>',
+    "custom": '<|tool_call>call:f{b:<|"|>y<|"|>}<tool_call|>',
+}
+GEMMA_OPEN = {"json": '"x', "custom": '<|"|>x'}
+
+
+class GemmaArgumentTests(unittest.TestCase):
+    """
+    A string left open can't take a later call's tags out with it, in either
+    form, and arguments that don't decode don't pass for a call with none.
+    """
+
+    def test_an_open_string_before_a_valid_call(self):
+        for form, valid in GEMMA_F.items():
+            for name, malformed in (
+                ("no call", "<|tool_call>garbage " + GEMMA_OPEN[form]),
+                ("unclosed call", "<|tool_call>call:g{a:" + GEMMA_OPEN[form]),
+                ("closed call", "<|tool_call>call:g{a:" + GEMMA_OPEN[form] + "}<tool_call|>"),
+            ):
+                with self.subTest(form=form, malformed=name):
+                    with self.assertRaises(ValueError):
+                        parse_toolcalls(malformed + valid, "gemma4", strict=True)
+
+    def test_arguments_that_dont_decode_are_rejected(self):
+        # The lenient parser makes them {}, which a client would take for a
+        # valid call with no arguments
+        for args in ("content:", "a:1,", "a:tru"):
+            with self.subTest(args=args):
+                text = f"<|tool_call>call:Write{{{args}}}<tool_call|>"
+                self.assertEqual(parse_toolcalls(text, "gemma4")[0].function.arguments, "{}")
+                with self.assertRaisesRegex(ValueError, "do not decode"):
+                    parse_toolcalls(text, "gemma4", strict=True)
+        # A call with no arguments is still one
+        calls = parse_toolcalls("<|tool_call>call:Write{}<tool_call|>", "gemma4", strict=True)
+        self.assertEqual(calls[0].function.arguments, "{}")
+
+    def test_closed_strings_still_parse(self):
+        for text, args in (
+            (GEMMA_F["json"] + GEMMA_F["custom"], [{"b": "y"}, {"b": "y"}]),
+            (
+                '<|tool_call>call:Write{content:<|"|>say "hi" now<|"|>,n:2}<tool_call|>',
+                [{"content": 'say "hi" now', "n": 2}],
+            ),
+        ):
+            with self.subTest(text=text):
+                calls = parse_toolcalls(text, "gemma4", strict=True)
+                self.assertEqual([json.loads(c.function.arguments) for c in calls], args)
+
+
 class DeepSeekStrictTests(unittest.TestCase):
     """Both DSML dialects get the same checks, in either spelling of the tags."""
 

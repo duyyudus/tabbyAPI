@@ -59,7 +59,7 @@ from uuid import uuid4
 from common.logger import xlogger
 from endpoints.OAI.utils.toolcall_formats import qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.common import coerce_param_value
-from endpoints.OAI.utils.tools import canonical_format_name
+from endpoints.OAI.utils.tools import canonical_format_name, parse_toolcalls
 
 # First characters whose stripped value may still json.loads() to something
 # other than the exact input string, per coerce_param_value(). Such values
@@ -484,7 +484,17 @@ class QwenToolCallDeltaStreamer:
         except Exception as exc:  # never fail the stream on verification
             xlogger.debug(f"Tool-call delta verification skipped: {exc}")
             return False
-        return self.emitter.verify(authoritative, label)
+        if not self.emitter.verify(authoritative, label):
+            return False
+        try:
+            # Strictly too, as the Messages and Responses APIs parse calls: a
+            # parameter given twice parses to the same calls leniently, but the
+            # client gets one of the two values without a word
+            parse_toolcalls(full_tool, "qwen3_coder", self.param_types, strict=True)
+        except Exception as exc:
+            xlogger.warning(f"{label}: the streamed tool calls do not parse strictly: {exc}")
+            return False
+        return True
 
 
 # Formats with an incremental streamer, by canonical format name

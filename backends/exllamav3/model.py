@@ -804,6 +804,8 @@ class ExllamaV3Container:
             self.reasoning_end_token,
         )
         self.tool_calls_in_reasoning = kwargs.get("tool_calls_in_reasoning", True)
+        # Chat streams send tool calls once they parse, unless this asks for pieces
+        self.stream_tool_arguments = bool(kwargs.get("stream_tool_arguments", False))
 
         # Reasoning budget defaults, overridable per request
         self.reasoning_budget_tokens = kwargs.get("reasoning_budget_tokens")

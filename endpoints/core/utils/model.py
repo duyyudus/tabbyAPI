@@ -346,6 +346,7 @@ LOAD_OPTION_GROUPS = [
             "reasoning_budget_tokens",
             "reasoning_budget_message",
             "tool_format",
+            "stream_tool_arguments",
             "harmony",
             "muse_glimmer",
         ],

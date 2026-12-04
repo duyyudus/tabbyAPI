@@ -17,6 +17,7 @@ No model weights or GPU required.
 """
 
 import asyncio
+import json
 import pathlib
 import unittest
 from types import SimpleNamespace
@@ -40,7 +41,12 @@ from endpoints.OAI.utils.chat_completion import (
 )
 from common.errors import ToolChoiceHTTPException
 from test_chat_completion_finish import (
+    HE,
+    HERMES_BAD,
     HERMES_CALL,
+    HS,
+    QS,
+    QE,
     LENGTH,
     QWEN_CALL,
     complete,
@@ -207,8 +213,9 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(response.choices[0].message.tool_calls), 2)
 
     async def test_parallel_false_streams_no_call_before_the_finish(self):
-        # Qwen calls are otherwise streamed as fragments while generated
-        mc = make_mc(["Calling.", QWEN_CALL, QWEN_CALL])
+        # Qwen calls are otherwise streamed as fragments while generated, on a
+        # model loaded with stream_tool_arguments
+        mc = make_mc(["Calling.", QWEN_CALL, QWEN_CALL], stream_tool_arguments=True)
         chunks = await stream_chunks(mc, request(parallel_tool_calls=False, stream=True))
         calls = [tc for d in deltas(chunks) for tc in d.get("tool_calls") or []]
         self.assertEqual([tc["index"] for tc in calls], [0])
@@ -332,6 +339,180 @@ GLIMMER_CALL = (
 )
 # What each format's call text carries of the arguments
 WRITTEN = {"harmony": '{"a": 1}', "muse_glimmer": '<atem:parameter name="a">1'}
+
+
+# A Hermes call whose arguments aren't an object; the lenient parser let it out
+HERMES_LIST_ARGS = HS + '{"name": "g", "arguments": []}' + HE
+QWEN_UNCLOSED = QS + "<function=g>\n<parameter=a>\nx"
+QWEN_TWICE = (
+    QS + "<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=a>\ny\n</parameter>\n"
+    "</function>\n" + QE
+)
+
+
+class StrictParsingTests(unittest.IsolatedAsyncioTestCase):
+    """
+    Calls are parsed strictly, as in the Messages and Responses APIs. A call
+    that would go out but doesn't parse means no call is made: the tool text
+    is output as is, as for any tool text that doesn't parse.
+    """
+
+    async def both(self, mc, data):
+        """The non-streamed choice, and the streamed calls, content and finishes."""
+
+        choice = (await complete(mc, data)).choices[0]
+        chunks = await stream_chunks(mc, data.model_copy(update={"stream": True}))
+        calls = [tc for d in deltas(chunks) for tc in d.get("tool_calls") or []]
+        content = "".join(d.get("content") or "" for d in deltas(chunks))
+        return choice, calls, content, finish_reasons(chunks)
+
+    async def test_arguments_that_arent_an_object_make_no_call(self):
+        mc = make_mc(["Calling.", HERMES_LIST_ARGS], tool_format="hermes")
+        choice, calls, content, finishes = await self.both(mc, request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual(choice.message.content, "Calling." + HERMES_LIST_ARGS)
+        self.assertEqual(
+            (calls, content, finishes[-1]), ([], "Calling." + HERMES_LIST_ARGS, "stop")
+        )
+
+    async def test_arguments_are_checked_where_the_format_doesnt(self):
+        # The old Mistral format parses a list of arguments without complaint
+        text = '[TOOL_CALLS][{"name": "g", "arguments": []}]'
+        mc = make_mc([text], tool_format="mistral_old")
+        choice, calls, content, _ = await self.both(mc, request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual((calls, content), ([], text))
+        # A dict of arguments still goes out
+        mc = make_mc(
+            ['[TOOL_CALLS][{"name": "g", "arguments": {"a": 1}}]'], tool_format="mistral_old"
+        )
+        choice = (await complete(mc, request())).choices[0]
+        self.assertEqual([tc.function.name for tc in choice.message.tool_calls], ["g"])
+
+    async def test_a_malformed_call_that_would_go_out_makes_no_call_at_all(self):
+        # As the other APIs fail such a reply: the client doesn't run half of it
+        for malformed in (HERMES_LIST_ARGS, HERMES_BAD):
+            # HERMES_BAD's broken JSON was skipped by the lenient parser, which
+            # let the call before it out alone
+            with self.subTest(malformed=malformed):
+                mc = make_mc([HERMES_CALL + malformed], tool_format="hermes")
+                choice, calls, content, _ = await self.both(mc, request())
+                self.assertIsNone(choice.message.tool_calls)
+                self.assertEqual(choice.message.content, HERMES_CALL + malformed)
+                self.assertEqual(calls, [])
+
+    async def test_text_between_calls_doesnt_let_part_of_the_batch_through(self):
+        # Separate runs: the malformed call still keeps the valid one back
+        mc = make_mc([HERMES_CALL, " and then ", HERMES_LIST_ARGS], tool_format="hermes")
+        choice, calls, content, finishes = await self.both(mc, request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual(choice.message.content, HERMES_CALL + " and then " + HERMES_LIST_ARGS)
+        self.assertEqual((calls, finishes[-1]), ([], "stop"))
+        self.assertEqual(content, HERMES_CALL + " and then " + HERMES_LIST_ARGS)
+        # With parallel_tool_calls false the first call is the malformed one
+        mc = make_mc([HERMES_LIST_ARGS, " and then ", HERMES_CALL], tool_format="hermes")
+        choice, calls, _, _ = await self.both(mc, request(parallel_tool_calls=False))
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual(calls, [])
+        # A malformed call the choice leaves out, in its own run, doesn't count
+        named_f = {"type": "function", "function": {"name": "f"}}
+        mc = make_mc([HERMES_CALL, " and then ", HERMES_LIST_ARGS], tool_format="hermes")
+        choice, calls, _, _ = await self.both(mc, request(tool_choice=named_f))
+        self.assertEqual([tc.function.name for tc in choice.message.tool_calls], ["f"])
+
+    async def test_an_unfinished_call_before_a_valid_one_makes_no_call(self):
+        # g never closes inside its wrapper; the valid f after it must not go out alone
+        unfinished = QS + "<function=g>\n<parameter=a>\nx\n" + QE
+        mc = make_mc([unfinished + QWEN_CALL])
+        choice, calls, content, finishes = await self.both(mc, request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual((calls, content, finishes[-1]), ([], unfinished + QWEN_CALL, "stop"))
+
+    async def test_a_hermes_block_with_no_object_keeps_the_next_call_back(self):
+        # The block runs on into the next call, whose braces the parser reads
+        text = HS + "garbage" + HERMES_CALL
+        choice, calls, content, finishes = await self.both(
+            make_mc([text], tool_format="hermes"), request()
+        )
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual((calls, content, finishes[-1]), ([], text, "stop"))
+
+    async def test_a_gemma_string_left_open_keeps_the_next_call_back(self):
+        for opening, valid in (
+            ('"x', '<|tool_call>call:f{b:"y"}<tool_call|>'),
+            ('<|"|>x', '<|tool_call>call:f{b:<|"|>y<|"|>}<tool_call|>'),
+        ):
+            with self.subTest(opening=opening):
+                text = "<|tool_call>garbage " + opening + valid
+                mc = make_mc([text], tool_format="gemma4")
+                choice, calls, content, finishes = await self.both(mc, request())
+                self.assertIsNone(choice.message.tool_calls)
+                self.assertEqual((calls, content, finishes[-1]), ([], text, "stop"))
+
+    async def test_gemma_arguments_that_dont_decode_make_no_call(self):
+        text = "<|tool_call>call:f{content:}<tool_call|>"
+        mc = make_mc([text], tool_format="gemma4")
+        choice, calls, content, finishes = await self.both(mc, request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual((calls, content, finishes[-1]), ([], text, "stop"))
+        # A call with no arguments still goes out
+        mc = make_mc(["<|tool_call>call:f{}<tool_call|>"], tool_format="gemma4")
+        choice = (await complete(mc, request())).choices[0]
+        self.assertEqual(
+            [(tc.function.name, tc.function.arguments) for tc in choice.message.tool_calls],
+            [("f", "{}")],
+        )
+
+    async def test_an_incomplete_tag_in_a_qwen_value_is_markup(self):
+        text = (
+            QS
+            + "<function=f>\n<parameter=a>\nliteral <parameter= and <tool_call>\n</parameter>\n</function>\n"
+            + QE
+        )
+        choice, calls, _, finishes = await self.both(make_mc([text]), request())
+        self.assertEqual(choice.finish_reason, "tool_calls")
+        self.assertEqual(
+            json.loads(choice.message.tool_calls[0].function.arguments),
+            {"a": "literal <parameter= and <tool_call>"},
+        )
+        self.assertEqual(finishes[-1], "tool_calls")
+
+    async def test_a_malformed_call_left_out_doesnt_count(self):
+        # Named f: the malformed call to g isn't going out anyway
+        mc = make_mc([HERMES_CALL + HERMES_LIST_ARGS], tool_format="hermes")
+        named_f = {"type": "function", "function": {"name": "f"}}
+        choice, calls, _, finishes = await self.both(mc, request(tool_choice=named_f))
+        self.assertEqual([tc.function.name for tc in choice.message.tool_calls], ["f"])
+        self.assertEqual([tc["function"]["name"] for tc in calls], ["f"])
+        self.assertEqual(finishes[-1], "tool_calls")
+        # Nor one after the first with parallel_tool_calls false
+        mc = make_mc([QWEN_CALL + QWEN_UNCLOSED])
+        choice, calls, _, _ = await self.both(mc, request(parallel_tool_calls=False))
+        self.assertEqual([tc.function.name for tc in choice.message.tool_calls], ["f"])
+        self.assertEqual([tc["function"]["name"] for tc in calls], ["f"])
+
+    async def test_a_forced_call_that_doesnt_parse_fails(self):
+        with self.assertRaises(ToolChoiceHTTPException) as raised:
+            await complete(
+                make_mc([HERMES_LIST_ARGS], tool_format="hermes"), request(tool_choice=NAMED_G)
+            )
+        self.assertIn("named g, but its call to g could not be parsed", raised.exception.detail)
+
+    async def test_a_parameter_given_twice_makes_no_call(self):
+        # The client would get one of the two values without a word. By default
+        # no piece of the call has gone out, streamed or not
+        choice, calls, content, finishes = await self.both(make_mc([QWEN_TWICE]), request())
+        self.assertIsNone(choice.message.tool_calls)
+        self.assertEqual(choice.finish_reason, "stop")
+        self.assertEqual((calls, content, finishes[-1]), ([], QWEN_TWICE, "stop"))
+        # With stream_tool_arguments the pieces are out already: the finish
+        # stays stop, so the client doesn't take them for a complete call
+        mc = make_mc([QWEN_TWICE], stream_tool_arguments=True)
+        chunks = await stream_chunks(mc, request(stream=True))
+        self.assertTrue([tc for d in deltas(chunks) for tc in d.get("tool_calls") or []])
+        self.assertEqual(finish_reasons(chunks)[-1], "stop")
 
 
 class ChannelFormatTests(unittest.IsolatedAsyncioTestCase):

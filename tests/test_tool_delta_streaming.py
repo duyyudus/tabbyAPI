@@ -57,6 +57,8 @@ def make_mc(chunks, **overrides):
         reasoning_budget_tokens=None,
         reasoning_budget_message=None,
         tool_calls_in_reasoning=True,
+        # These tests exercise the pieces streamed while a call is written
+        stream_tool_arguments=True,
     )
 
     async def stream_generate(*args, **kwargs):

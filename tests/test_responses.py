@@ -163,6 +163,7 @@ class FakeContainer:
     start_in_reasoning = "never"
     tool_format = "qwen3_coder"
     tool_calls_in_reasoning = True
+    stream_tool_arguments = False
     use_vision = False
     model_dir = Path("/models/test-model")
     template_vars_default = {}

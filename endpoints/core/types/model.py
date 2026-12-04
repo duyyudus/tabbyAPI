@@ -235,6 +235,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
         default=None,
         description='Format name, "auto", or an empty string to disable tool call parsing',
     )
+    stream_tool_arguments: Optional[bool] = None
     harmony: Optional[bool] = None
     muse_glimmer: Optional[bool] = None
 

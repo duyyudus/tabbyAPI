@@ -683,6 +683,19 @@ class ModelConfig(BaseConfigModel):
             "docs for the supported formats. Leave blank to disable tool call parsing."
         ),
     )
+    stream_tool_arguments: bool = Field(
+        False,
+        description=(
+            "Stream tool call arguments in chat completions while they are generated\n"
+            "(default: False). By default a streamed chat completion sends its tool calls\n"
+            "with its last chunk, once they parse completely, as the Messages and\n"
+            "Responses APIs do. When True, formats with an incremental streamer\n"
+            "(qwen3_coder) send each call's arguments in pieces as they are written,\n"
+            "which shows the progress of long arguments, but before the call is checked:\n"
+            "a call that then fails strict parsing keeps finish_reason stop, though a\n"
+            "client that assembles the pieces may still run it."
+        ),
+    )
     harmony: Optional[bool] = Field(
         None,
         description=(

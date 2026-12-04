@@ -451,10 +451,130 @@ def parse_tool_run(
     return calls
 
 
+@dataclass(frozen=True)
+class _Values:
+    """
+    Where a format writes argument values, so tags are counted outside them:
+    literal markup in a value (a file that documents tool calls, say) is the
+    tool's input, not structure. pattern matches a value as the parser does:
+    by default (opening tag)(value)(closing tag). A value that never closes
+    runs on to the next closing tag of its kind, which comes after the next
+    value's opening tag, so it holds that tag: a value with a complete one
+    (confusable, the parser's own syntax for it) stays in, to be counted, as a
+    value holding one as markup can't be told from it. Other markup, call and
+    wrapper tags included, is taken out. JSON arguments are taken out only
+    where they parse (blank): a value that runs on into the next call doesn't.
+    """
+
+    pattern: re.Pattern
+    confusable: Optional[re.Pattern] = None
+    blank: Optional[Callable] = None  # the value's replacement, if not its two tags
+
+
+def _tagged(opening: str, closing: str) -> _Values:
+    """Values between two tags, as the format's parser matches them."""
+
+    return _Values(re.compile(f"({opening})(.*?)({closing})", re.DOTALL), re.compile(opening))
+
+
+def _hermes_value(match) -> str:
+    """
+    A block's JSON object as the parser reads it (its outermost braces), taken
+    out if it parses: text around it, such as a call that never closed before
+    it, stays to be counted.
+    """
+
+    content = match.group(2)
+    start, end = content.find("{"), content.rfind("}")
+    if start != -1 and end > start:
+        try:
+            json.loads(content[start : end + 1])
+        except ValueError:
+            pass
+        else:
+            return match.group(1) + content[:start] + "{}" + content[end + 1 :] + match.group(3)
+    return match.group(0)
+
+
+def _gemma_strings(args: str) -> str:
+    """Gemma arguments with their strings taken out, in both forms (JSON and <|"|> quoting)."""
+
+    return gemma4._STRING_PATTERN.sub(
+        lambda string: '""' if string.group(1) is not None else '<|"|><|"|>', args
+    )
+
+
+def _gemma_value(match) -> str:
+    """
+    A call the parser recognizes, with the strings in its arguments taken out.
+    Strings are matched only there: one left open in a malformed call would
+    pair with a quote in the next and take the tags between out with it, so
+    text outside recognized calls stays to be counted. A recognized call's
+    arguments must decode (_validate_complete_calls), a string left open
+    included.
+    """
+
+    call, offset = match.group(0), match.start()
+    args = _gemma_strings(match.group(2))
+    return call[: match.start(2) - offset] + args + call[match.end(2) - offset :]
+
+
+def _json_value(match) -> str:
+    """Arguments taken out if they parse as JSON; otherwise they stay to be counted."""
+
+    try:
+        json.loads(match.group(2))
+    except ValueError:
+        return match.group(0)
+    return match.group(1) + match.group(3)
+
+
+_DSML = _tagged(
+    r'<｜DSML｜ ?parameter name="[^"]*" string="(?:true|false)">', r"</｜DSML｜ ?parameter>"
+)
+_VALUES = {
+    hermes: _Values(
+        re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.DOTALL), blank=_hermes_value
+    ),
+    kimi: _Values(
+        re.compile(r"(<\|tool_call_argument_begin\|>)(.*?)(<\|tool_call_end\|>)", re.DOTALL),
+        blank=_json_value,
+    ),
+    # Both of Gemma's string forms, standard JSON strings and <|"|> quoting
+    gemma4: _Values(gemma4._CALL_PATTERN, blank=_gemma_value),
+    qwen3_coder: _tagged(r"<parameter=[^>\s]+[^>]*>", r"</parameter>"),
+    glm4_5: _tagged(r"<arg_value>", r"</arg_value>"),
+    hy3: _tagged(r"<arg_value:opensource>", r"</arg_value:opensource>"),
+    minimax_m2: _tagged(r'<parameter\s+name="[^"]+"[^>]*>', r"</parameter>"),
+    muse_glimmer: _tagged(r'<atem:parameter name="[^"]+">', r"</atem:parameter>"),
+    deepseek_v4: _DSML,
+    deepseek_v41: _DSML,
+}
+
+
+def _structure(text: str, parser) -> str:
+    """The call text with its argument values taken out, leaving their tags (see _Values)."""
+
+    values = _VALUES.get(parser)
+    if values is None:
+        return text
+
+    def blank(match):
+        if values.blank is not None:
+            return values.blank(match)
+        if values.confusable is not None and values.confusable.search(match.group(2)):
+            return match.group(0)
+        return match.group(1) + match.group(3)
+
+    return values.pattern.sub(blank, text)
+
+
 def _validate_complete_calls(text, parser, calls):
     """Reject partial parses; legacy chat parsers intentionally tolerate malformed calls."""
     if not calls:
         raise ValueError("No complete tool calls could be parsed")
+    # Tags are counted outside argument values, which may hold literal markup
+    full_text, text = text, _structure(text, parser)
     start, end = parser.TOOLCALL_START, parser.TOOLCALL_END
     if start and end and text.count(start) != text.count(end):
         raise ValueError("Unclosed tool call wrapper")
@@ -480,21 +600,26 @@ def _validate_complete_calls(text, parser, calls):
     if parser is mistral and text.count(start) != len(calls):
         raise ValueError("Tool parser could not consume every Mistral call")
     if parser is mistral_old:
-        expected = json.loads(text.removeprefix(start).strip())
+        expected = json.loads(full_text.removeprefix(start).strip())
         if not isinstance(expected, list) or len(expected) != len(calls):
             raise ValueError("Tool parser could not consume every Mistral call")
     # JSON argument parsers wrap undecodable arguments as {"input": raw}; reject those.
     if parser is hermes:
-        for block in hermes._OUTER.findall(text):
+        for block in hermes._OUTER.findall(full_text):
             call = hermes._parse_block(block)
             _require_json_object(call.get("arguments", call.get("parameters", {})), allow_null=True)
+    # The Gemma parser makes arguments that don't decode empty, which a client
+    # would take for a call with no arguments
+    if parser is gemma4:
+        for match in gemma4._CALL_PATTERN.finditer(full_text):
+            gemma4._gemma_to_json(match.group(2), strict=True)
     if parser is kimi:
-        for match in kimi._CALL.finditer(text):
+        for match in kimi._CALL.finditer(full_text):
             _require_json_object(match.group("args") or "{}")
     if parser is olmo3:
-        _validate_olmo3_calls(text, calls)
+        _validate_olmo3_calls(full_text, calls)
     if parser is lfm2:
-        _validate_lfm2_calls(text, calls)
+        _validate_lfm2_calls(full_text, calls)
     # Missing/duplicate parameter tags must not silently turn into fewer arguments.
     parameter_tags = {
         qwen3_coder: (r"<parameter=[^>]+>", "</parameter>"),

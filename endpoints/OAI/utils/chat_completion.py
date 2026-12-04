@@ -54,7 +54,9 @@ from endpoints.OAI.utils.stream_parser import (
     TagStreamParser,
 )
 from endpoints.OAI.utils.tools import (
+    UnparsedCall,
     get_toolcall_tags,
+    parse_tool_run,
     parse_toolcalls,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
@@ -924,32 +926,10 @@ async def apply_chat_template(data: ChatCompletionRequest, turn_instruction: Opt
         raise HTTPException(400, error_message) from exc
 
 
-def _parse_tool_calls(
-    text: str,
-    tool_format: str,
-    label: str,
-    param_types: Optional[dict] = None,
-) -> list:
-    """
-    Parse collected tool calls and convert to OAI format.
+def _call_names(call) -> list:
+    """The tools a call (an OAI dict, or an UnparsedCall) calls."""
 
-    Insert tool indices as well. (These are not choice indices; OAI enumerates the tool
-    calls within each individual choice, and the delta streamer numbers them the same way.)
-    param_types carries the parameter types declared by the request's tools.
-    """
-
-    parsed = parse_toolcalls(text, tool_format, param_types)
-    for tc_idx, p in enumerate(parsed):
-        p.index = tc_idx
-    dumped = [p.model_dump(mode="json") for p in parsed]
-
-    if len(parsed):
-        num = len(parsed)
-        xlogger.info(
-            f"{label}: parsed {num} tool call{'' if num == 1 else 's'} ({tool_format})",
-            {"tool_format": tool_format, "parsed": parsed, "dumped": dumped},
-        )
-    return dumped
+    return call.names if isinstance(call, UnparsedCall) else [call["function"]["name"]]
 
 
 # The delta field each text channel streams in
@@ -995,17 +975,19 @@ class _ChoiceOutput:
 
     Tool call text is resolved one run at a time, a run being the tool text
     between other output (one or more call blocks): when output resumes, or at
-    the finish. A run that makes no call is output as text where it stood, on
-    the text channel it interrupted (the parser marks phase changes with empty
-    events, so this holds even with no text between a reasoning tag and a
-    call). The calls of the other runs are made at the finish, and only by a
-    generation that ended on its own: one cut off by the token limit, a cancel
-    or loop detection may end inside a call, which a client must not run. It
-    keeps its finish reason, as the Messages API keeps max_tokens, and its runs
-    are output as text instead. Output after a run that made calls waits for
-    the finish, as in the Messages API, so that run's text, if output, stands
-    where it was written. So a finish reason of tool_calls always comes with
-    calls, and no output is lost or reordered.
+    the finish. Each run is parsed strictly (_parse_run), and its calls,
+    malformed ones included, wait in order for the finish, which settles which
+    go out (a forced tool_choice, parallel_tool_calls). If one that would go
+    out doesn't parse, none does, and every run is output as text where it
+    stood, on the text channel it interrupted (the parser marks phase changes
+    with empty events, so this holds even with no text between a reasoning tag
+    and a call). Calls are made only by a generation that ended on its own:
+    one cut off by the token limit, a cancel or loop detection may end inside
+    a call, which a client must not run. It keeps its finish reason, as the
+    Messages API keeps max_tokens, and its runs are output as text instead.
+    Output after a run waits for the finish, as in the Messages API, so the
+    run's text, if output, stands where it was written. So a finish reason of
+    tool_calls always comes with calls, and no output is lost or reordered.
     """
 
     def __init__(
@@ -1047,7 +1029,11 @@ class _ChoiceOutput:
         self.tool_text = ""  # all tool text, for the streamer's cross-check
         self.run = ""  # the open run
         self.run_streamed = False  # whether the streamer emitted fragments for it
-        self.calls: list = []  # the calls of closed runs, as parsed (not streamed)
+        # The calls of closed runs, as parsed (not streamed): OAI dicts, and
+        # UnparsedCall for those that don't parse
+        self.calls: list = []
+        # Calls that didn't parse and kept the reply from making calls
+        self.unparsed: list = []
 
         # Output from the first run that made calls on, as (channel, text,
         # is_run, logprobs), held until the finish says whether those calls
@@ -1138,19 +1124,54 @@ class _ChoiceOutput:
             return
 
         if parse:
-            calls = _parse_tool_calls(run, self.tool_format, self.label, self.param_types)
-            if calls:
-                self.calls += calls
-                self.deferred.append((self.channel, run, True, []))
-                return
-            xlogger.warning(
-                f"{self.label}: the model's tool call could not be parsed "
-                f"({self.tool_format}); its text is output as is",
-                {"tool_format": self.tool_format, "tool_text": run},
-            )
+            # Malformed calls stay in order with the others until the finish
+            # settles which go out (_settle): one that would go out means none
+            # does, wherever it stands
+            self.calls += self._parse_run(run)
+            self.deferred.append((self.channel, run, True, []))
+            return
 
         # Tool text: no content tokens' logprobs belong to it
         self._emit(self.channel, run, is_content_text=False)
+
+    def _parse_run(self, run: str) -> list:
+        """
+        A run's calls, parsed strictly, as the Messages and Responses APIs parse
+        them (parse_tool_run): OAI dicts for the calls that parse and whose
+        arguments are a JSON object, UnparsedCall for the others. A malformed
+        call that won't go out (to a tool a forced choice leaves out, or past
+        the first with parallel_tool_calls false) is dropped like the others.
+        """
+
+        try:
+            parsed = parse_tool_run(run, self.tool_format, self.param_types)
+        except Exception as exc:
+            # No single call to put the failure on
+            names = [call.function.name for call in parse_toolcalls(run, self.tool_format)]
+            return [UnparsedCall(names, exc)]
+
+        calls = []
+        for call in parsed:
+            if not isinstance(call, UnparsedCall):
+                try:
+                    arguments = json.loads(call.function.arguments)
+                except ValueError:
+                    arguments = None
+                if not isinstance(arguments, dict):
+                    error = ValueError(f"arguments for {call.function.name} are not a JSON object")
+                    call = UnparsedCall([call.function.name], error)
+                else:
+                    call = call.model_dump(mode="json")
+            calls.append(call)
+
+        valid = [call for call in calls if not isinstance(call, UnparsedCall)]
+        if valid:
+            xlogger.info(
+                f"{self.label}: parsed {len(valid)} tool call{'' if len(valid) == 1 else 's'} "
+                f"({self.tool_format})",
+                {"tool_format": self.tool_format, "parsed": valid},
+            )
+        return calls
 
     def _settle(self, finish_reason: str) -> tuple[list, str]:
         if not self.tool_text:
@@ -1188,17 +1209,31 @@ class _ChoiceOutput:
             return [], finish_reason
 
         if self.calls:
-            self.calls = self._forced_calls(self.calls)
-            if not self.parallel and len(self.calls) > 1:
+            calls = self._forced_calls(self.calls)
+            if not self.parallel and len(calls) > 1:
                 xlogger.warning(
-                    f"{self.label}: keeping the first of {len(self.calls)} tool calls, as "
+                    f"{self.label}: keeping the first of {len(calls)} tool calls, as "
                     "parallel_tool_calls is false"
                 )
-                self.calls = self.calls[:1]
+                calls = calls[:1]
+            unparsed = [call for call in calls if isinstance(call, UnparsedCall)]
+            if unparsed:
+                # A call that would go out doesn't parse. The other APIs fail such
+                # a reply; here, as for any tool text that doesn't parse, no call
+                # is made and the text is output as is
+                self.unparsed += unparsed
+                xlogger.warning(
+                    f"{self.label}: a tool call could not be parsed ({self.tool_format}): "
+                    + "; ".join(str(call.error) for call in unparsed)
+                    + "; no call is made and the tool text is output as is",
+                    {"tool_format": self.tool_format, "tool_text": self.tool_text},
+                )
+                return [], finish_reason
             # Numbered within the choice, as OpenAI does
-            for index, call in enumerate(self.calls):
+            for index, call in enumerate(calls):
                 call["index"] = index
-            return self.calls, "tool_calls"
+            self.calls = calls
+            return calls, "tool_calls"
 
         return [], finish_reason
 
@@ -1214,8 +1249,11 @@ class _ChoiceOutput:
         if self.allowed is None:
             return calls
 
-        names = [c["function"]["name"] for c in calls]
-        kept = [c for c in calls if c["function"]["name"] in self.allowed]
+        names = [name for c in calls for name in _call_names(c)]
+        # A malformed call that names no tool might be one the choice allows
+        kept = [
+            c for c in calls if not _call_names(c) or any(n in self.allowed for n in _call_names(c))
+        ]
         if not kept:
             raise ToolChoiceError(
                 f"tool_choice {self._choice_text()}, but the model called " + ", ".join(names)
@@ -1223,7 +1261,7 @@ class _ChoiceOutput:
         if self.named:
             kept = kept[:1]
         if len(kept) < len(calls):
-            dropped = [c["function"]["name"] for c in calls if not any(c is k for k in kept)]
+            dropped = [n for c in calls if not any(c is k for k in kept) for n in _call_names(c)]
             xlogger.warning(
                 f"{self.label}: dropping the calls to {', '.join(dropped)}, as tool_choice "
                 + self._choice_text()
@@ -1243,6 +1281,12 @@ class _ChoiceOutput:
         """
 
         if self.required and finish_reason == "stop":
+            names = sorted({name for call in self.unparsed for name in call.names})
+            if self.unparsed:
+                what = f"its call to {', '.join(names)}" if names else "its tool call"
+                raise ToolChoiceError(
+                    f"tool_choice {self._choice_text()}, but {what} could not be parsed"
+                )
             raise ToolChoiceError(f"tool_choice {self._choice_text()}, but the model called none")
 
 
@@ -1532,7 +1576,8 @@ async def _chat_stream_collector(
 
     In streaming mode, emits chunks of text to be emitted as deltas to the client, divided into
     reasoning/content/tool phases (see _ChoiceOutput). Tool calls are sent with the last chunk,
-    or as fragments while they are generated for formats with a delta streamer.
+    or, on a model loaded with stream_tool_arguments, as fragments while they are generated for
+    formats with a delta streamer.
 
     In non-streaming mode, collects everything with the same logic but then emits a single
     response packet at the end, to be combined with any other choices (for n>1 requests) and
@@ -1591,12 +1636,19 @@ async def _chat_stream_collector(
 
             if output is None:
                 tool_format = packet["tool_format"]
-                # Calls are dropped with parallel_tool_calls false (past the first)
-                # or a forced tool_choice (to tools it doesn't allow, and past the
-                # first for a named tool), so none may be streamed before the
-                # finish settles which go out
+                # Calls go out with the last chunk, once they parse strictly, as
+                # in the Messages and Responses APIs: pieces sent while a call is
+                # written would reach the client before it is checked. A model
+                # loaded with stream_tool_arguments streams them all the same,
+                # except where calls are dropped (past the first with
+                # parallel_tool_calls false, or with a forced tool_choice), so
+                # none may go out before the finish settles which do
                 parallel = params.parallel_tool_calls is not False
-                settle_at_finish = not parallel or forced_tool_choice(params.tool_choice)
+                settle_at_finish = (
+                    not model.container.stream_tool_arguments
+                    or not parallel
+                    or forced_tool_choice(params.tool_choice)
+                )
                 streamer = None
                 if streaming_mode and packet["use_tool"] and not settle_at_finish:
                     streamer = make_delta_streamer(tool_format, param_types)

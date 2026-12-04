@@ -50,6 +50,7 @@ def make_mc(
     pause=0.0,
     cleanup_delay=0.0,
     no_finish_for=(),
+    stream_tool_arguments=False,
 ):
     """
     A mocked container streaming chunks, then a finish chunk (none if finish is
@@ -69,6 +70,7 @@ def make_mc(
         reasoning_budget_message=None,
         tool_calls_in_reasoning=True,
         start_in_reasoning="never",
+        stream_tool_arguments=stream_tool_arguments,
     )
 
     async def stream_generate(request_id, *args, **kwargs):
@@ -218,7 +220,8 @@ class ToolCallFinishTests(unittest.IsolatedAsyncioTestCase):
     async def test_streamed_fragments_of_a_cut_off_call_keep_length(self):
         # Fragments of the unfinished call already went out and can't be
         # taken back; length tells the client the call is incomplete
-        chunks = await stream_chunks(make_mc([QWEN_CUT], finish=LENGTH), make_request(stream=True))
+        mc = make_mc([QWEN_CUT], finish=LENGTH, stream_tool_arguments=True)
+        chunks = await stream_chunks(mc, make_request(stream=True))
 
         self.assertTrue([d for d in deltas(chunks) if d.get("tool_calls")])
         self.assertEqual(finish_reasons(chunks)[-1], "length")
@@ -333,15 +336,41 @@ class ReviewFollowUpTests(unittest.IsolatedAsyncioTestCase):
     async def test_streamed_call_cut_by_a_stop_string_is_not_tool_calls(self):
         # A stop string ends the generation inside a call: the backend reports
         # stop, fragments of the call went out, and no complete call exists
-        chunks = await stream_chunks(make_mc([QWEN_CUT]), make_request(stream=True))
+        mc = make_mc([QWEN_CUT], stream_tool_arguments=True)
+        chunks = await stream_chunks(mc, make_request(stream=True))
 
         self.assertTrue([d for d in deltas(chunks) if d.get("tool_calls")])
         self.assertEqual(finish_reasons(chunks)[-1], "stop")
 
     async def test_streamed_complete_call_is_still_tool_calls(self):
-        chunks = await stream_chunks(make_mc([QWEN_CALL]), make_request(stream=True))
+        for stream_tool_arguments in (False, True):
+            with self.subTest(stream_tool_arguments=stream_tool_arguments):
+                mc = make_mc([QWEN_CALL], stream_tool_arguments=stream_tool_arguments)
+                chunks = await stream_chunks(mc, make_request(stream=True))
+                self.assertEqual(finish_reasons(chunks)[-1], "tool_calls")
 
+    async def test_calls_go_out_with_the_last_chunk_by_default(self):
+        # Once they parse strictly, as in the Messages and Responses APIs: no
+        # piece of a call reaches the client before it is checked
+        mc = make_mc(["Checking. ", QWEN_CALL[:30], QWEN_CALL[30:], " Done."])
+        chunks = await stream_chunks(mc, make_request(stream=True))
+        with_calls = [
+            i for i, c in enumerate(chunks) if any(d.get("tool_calls") for d in deltas([c]))
+        ]
+        self.assertEqual(len(with_calls), 1)
         self.assertEqual(finish_reasons(chunks)[-1], "tool_calls")
+        call = [tc for d in deltas(chunks) for tc in d.get("tool_calls") or []]
+        self.assertEqual(len(call), 1)
+        self.assertEqual(json.loads(call[0]["function"]["arguments"]), {"a": "x"})
+        # On a model loaded with stream_tool_arguments they stream in pieces
+        mc = make_mc(
+            ["Checking. ", QWEN_CALL[:30], QWEN_CALL[30:], " Done."], stream_tool_arguments=True
+        )
+        chunks = await stream_chunks(mc, make_request(stream=True))
+        with_calls = [
+            i for i, c in enumerate(chunks) if any(d.get("tool_calls") for d in deltas([c]))
+        ]
+        self.assertGreater(len(with_calls), 1)
 
     async def test_aborted_choice_beside_a_finished_one_streaming_usage(self):
         mc = make_mc(["Hi"], pause=0.01, no_finish_for=("rid-1",))

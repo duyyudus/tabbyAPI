@@ -32,7 +32,13 @@ _STRING_PATTERN = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|<\|"\|>(.*?)<\|"\|>', 
 _KEY_PATTERN = re.compile(r"([a-zA-Z0-9_]+)\s*:")
 
 
-def _gemma_to_json(raw_args: str) -> dict:
+def _gemma_to_json(raw_args: str, strict: bool = False) -> dict:
+    """
+    A call's arguments as a dict. Arguments that don't decode come back empty,
+    or, with strict, raise ValueError: a malformed call must stay apart from a
+    valid call with no arguments.
+    """
+
     if not raw_args or not raw_args.strip():
         return {}
 
@@ -67,6 +73,8 @@ def _gemma_to_json(raw_args: str) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
+        if strict:
+            raise ValueError(f"Tool call arguments do not decode: {e}") from None
         xlogger.debug("gemma4: JSON decoding failed for raw args", {"text": text, "error": str(e)})
         return {}
 
