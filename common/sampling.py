@@ -393,6 +393,19 @@ class BaseSamplerRequest(BaseModel):
     # For a reasoning-phase copy: where each overridden value came from
     _reasoning_sources: dict = PrivateAttr(default_factory=dict)
 
+    # The effective overrides this request's defaults and forced values were
+    # resolved under (see overrides_changed)
+    _overrides_seen: Optional[dict] = PrivateAttr(default=None)
+
+    def overrides_changed(self) -> bool:
+        """
+        Whether the sampler overrides changed since this request was validated:
+        a model load replaces the model's layer, so a request validated while
+        another model was loaded holds that model's defaults and forced values.
+        """
+
+        return self._overrides_seen != overrides_container.effective()
+
     def reasoning_params(self) -> Optional["BaseSamplerRequest"]:
         """
         The sampler settings for the reasoning block: this request's settings
@@ -547,6 +560,7 @@ class BaseSamplerRequest(BaseModel):
         # model if they do not exist post creation
         if not reasoning_copy:
             apply_forced_sampler_overrides(self)
+            self._overrides_seen = deepcopy(overrides_container.effective())
 
         if self.min_temp and self.max_temp and self.min_temp > self.max_temp:
             raise ValidationError("min temp cannot be more then max temp")

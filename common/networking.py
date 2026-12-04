@@ -14,7 +14,11 @@ from pydantic import BaseModel
 from typing import Optional
 from uuid import uuid4
 
-from common.errors import context_length_error_content, loop_detected_error_content
+from common.errors import (
+    context_length_error_content,
+    loop_detected_error_content,
+    tool_choice_error_content,
+)
 from common.tabby_config import config
 
 
@@ -62,6 +66,13 @@ def get_loop_detected_generator_error(message: str):
 
     handle_request_error(message, exc_info=False)
     return json.dumps(loop_detected_error_content(message))
+
+
+def get_tool_choice_generator_error(message: str):
+    """Get the error for a reply that didn't follow its tool_choice, in an active stream."""
+
+    handle_request_error(message, exc_info=False)
+    return json.dumps(tool_choice_error_content(message))
 
 
 def handle_request_error(

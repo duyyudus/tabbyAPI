@@ -11,8 +11,10 @@ from common.logger import UVICORN_LOG_CONFIG
 from common.errors import (
     ContextLengthHTTPException,
     LoopDetectedHTTPException,
+    ToolChoiceHTTPException,
     context_length_exception_handler,
     loop_detected_exception_handler,
+    tool_choice_exception_handler,
 )
 from common.networking import get_global_depends
 from common.optional_dependencies import package_version_info
@@ -41,6 +43,7 @@ def setup_app(host: Optional[str] = None, port: Optional[int] = None):
     )
     app.add_exception_handler(ContextLengthHTTPException, context_length_exception_handler)
     app.add_exception_handler(LoopDetectedHTTPException, loop_detected_exception_handler)
+    app.add_exception_handler(ToolChoiceHTTPException, tool_choice_exception_handler)
 
     # Allow CORS requests from the configured origins.
     # allow_credentials stays False: TabbyAPI authenticates with a header/query

@@ -41,6 +41,8 @@ from endpoints.OAI.types.decisions import (
 from endpoints.OAI.utils.common_ import load_inline_model
 from endpoints.OAI.utils.chat_completion import (
     apply_chat_template,
+    release_text_constraints,
+    tool_choice_instruction,
     generate_chat_completion,
     stream_generate_chat_completion,
 )
@@ -98,19 +100,27 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
     async with load_lock:
         if data.model:
             await load_inline_model(data.model, request)
+        # The request was validated before taking the lock, under the overrides
+        # of the model loaded then. If this or a request ahead of it loaded
+        # another, its sampler settings are resolved again, under the model it
+        # runs on
+        if data.overrides_changed():
+            data = CompletionRequest.model_validate(raw_json)
         await check_model_container()
         model_path = model.container.model_dir
 
     # Prepare raw prompt (will be str or list[str])
     prompt = data.prompt
 
-    # Any JSON object, no particular schema. "json_object" is OpenAI's name for it
-    if data.response_format.type in ("json_object", "json"):
-        data.json_schema = {"type": "object"}
+    # A schema the server forces wins over the request's response_format
+    if data.param_source("json_schema") != "forced":
+        # Any JSON object, no particular schema. "json_object" is OpenAI's name for it
+        if data.response_format.type in ("json_object", "json"):
+            data.json_schema = {"type": "object"}
 
-    # Also accept specific schema from response_format
-    if data.response_format.type == "json_schema":
-        data.json_schema = data.response_format.json_schema
+        # Also accept specific schema from response_format
+        if data.response_format.type == "json_schema":
+            data.json_schema = data.response_format.json_schema
 
     try:
         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} completions")
@@ -174,9 +184,19 @@ async def chat_completion_request(
     raw_json = await request.json()
     xlogger.debug("[ENDPOINT] /v1/chat/completions", {"raw": raw_json})
 
+    # Before any inline model load: a choice the tools can't satisfy is a 400,
+    # which must not switch the loaded model first
+    turn_instruction = tool_choice_instruction(data)
+
     async with load_lock:
         if data.model:
             await load_inline_model(data.model, request)
+        # The request was validated before taking the lock, under the overrides
+        # of the model loaded then. If this or a request ahead of it loaded
+        # another, its sampler settings (forced values, defaults) and their
+        # sources are resolved again, under the model it runs on
+        if data.overrides_changed():
+            data = ChatCompletionRequest.model_validate(raw_json)
         await check_model_container()
         model_path = model.container.model_dir
 
@@ -187,16 +207,22 @@ async def chat_completion_request(
             exc_info=False,
         ).error.message
         raise HTTPException(422, error_message)
-    prompt, mm_embeddings = await apply_chat_template(data)
+    prompt, mm_embeddings = await apply_chat_template(data, turn_instruction)
     await write_chat_completion_prompt_log(request, prompt)
 
-    # Any JSON object, no particular schema. "json_object" is OpenAI's name for it
-    if data.response_format.type in ("json_object", "json"):
-        data.json_schema = {"type": "object"}
+    # A schema the server forces (a sampler override with force) wins over the
+    # request's response_format, as forced overrides win over request values
+    if data.param_source("json_schema") != "forced":
+        # Any JSON object, no particular schema. "json_object" is OpenAI's name for it
+        if data.response_format.type in ("json_object", "json"):
+            data.json_schema = {"type": "object"}
 
-    # Also accept specific schema from response_format
-    if data.response_format.type == "json_schema":
-        data.json_schema = data.response_format.json_schema
+        # Also accept specific schema from response_format
+        if data.response_format.type == "json_schema":
+            data.json_schema = data.response_format.json_schema
+
+    # A forced tool call must not meet a grammar for text
+    release_text_constraints(data)
 
     try:
         disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} chat/completions")
@@ -305,7 +331,7 @@ async def apply_template_request(data: ChatCompletionRequest) -> dict:
         ).error.message
         raise HTTPException(422, error_message)
 
-    prompt, _ = await apply_chat_template(data)
+    prompt, _ = await apply_chat_template(data, tool_choice_instruction(data))
     return {"prompt": prompt}
 
 

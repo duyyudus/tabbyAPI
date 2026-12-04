@@ -14,6 +14,8 @@ from common.errors import (
     GrammarParseError,
     LoopDetectedError,
     LoopDetectedHTTPException,
+    ToolChoiceError,
+    ToolChoiceHTTPException,
 )
 from common.logger import xlogger
 import re
@@ -23,6 +25,7 @@ from common.multimodal import MultimodalEmbeddingWrapper
 from common.networking import (
     get_context_length_generator_error,
     get_generator_error,
+    get_tool_choice_generator_error,
     get_loop_detected_generator_error,
     handle_request_error,
     request_tag,
@@ -39,6 +42,7 @@ from endpoints.OAI.types.chat_completion import (
     ChatCompletionResponse,
 )
 from endpoints.OAI.types.common import Timings, UsageStats
+from endpoints.OAI.types.tools import NamedToolChoice
 from endpoints.OAI.utils.completion import _gen_label, _parse_gen_request_id
 from endpoints.OAI.utils.stream_parser import (
     CONTENT,
@@ -379,26 +383,37 @@ def _expose_reasoning(message: dict):
 
 
 IMAGE_OMITTED = "[Image omitted: this model cannot view images]"
+IMAGE_PLACEHOLDER = "<image>"
 
 
 async def format_messages_with_template(
     messages: List[ChatCompletionMessage],
     existing_template_vars: Optional[dict] = None,
+    embed_images: bool = True,
 ):
-    """Barebones function to format chat completion messages into a prompt."""
+    """
+    Barebones function to format chat completion messages into a prompt. The
+    messages are left as they are. With embed_images False, an image part is
+    rendered as a fixed placeholder and nothing is fetched: for comparing
+    renders of the same messages.
+    """
 
     template_vars = unwrap(existing_template_vars, {})
-    mm_embeddings = MultimodalEmbeddingWrapper() if model.container.use_vision else None
+    vision = model.container.use_vision and embed_images
+    mm_embeddings = MultimodalEmbeddingWrapper() if vision else None
 
     # Convert all messages to a dictionary representation
     message_dicts: List[dict] = []
     omitted: List[int] = []
     for index, message in enumerate(messages):
+        message_dict = message.model_dump(exclude_none=True)
         if isinstance(message.content, list):
             concatenated_content = ""
             for content in message.content:
                 if content.type == "text":
                     concatenated_content += content.text
+                elif not embed_images:
+                    concatenated_content += IMAGE_PLACEHOLDER
                 elif mm_embeddings is None:
                     # Without vision the model is told an image was there, as
                     # in the Messages API, so it doesn't answer as if it saw
@@ -410,10 +425,9 @@ async def format_messages_with_template(
                     await mm_embeddings.add(model.container, content.image_url.url)
                     concatenated_content += mm_embeddings.text_alias[-1]
 
-            # Convert the message content into a concatenated string
-            message.content = concatenated_content
+            # The template gets the parts as one string
+            message_dict["content"] = concatenated_content
 
-        message_dict = message.model_dump(exclude_none=True)
         _expose_reasoning(message_dict)
         message_dicts.append(message_dict)
 
@@ -528,18 +542,22 @@ def _mark_continued_final_message(data: ChatCompletionRequest) -> str:
     return final_text
 
 
-async def _open_reasoning_block(data: ChatCompletionRequest, reasoning: str):
+async def _open_reasoning_block(
+    data: ChatCompletionRequest, reasoning: str, messages: Optional[list] = None
+):
     """
     Prompt for continuing reasoning that the template doesn't render, as
     Gemma 4's strips it: the generation prompt, with the reasoning block opened
-    here as llama.cpp does. Returns the same as format_messages_with_template.
+    here as llama.cpp does. messages are those of the prompt, data.messages by
+    default. Returns the same as format_messages_with_template.
     """
 
     start_token = model.container.reasoning_start_token
     end_token = model.container.reasoning_end_token
 
+    messages = data.messages if messages is None else messages
     prompt, mm_embeddings, template_vars = await format_messages_with_template(
-        data.messages[:-1], {**data.template_vars, "add_generation_prompt": True}
+        messages[:-1], {**data.template_vars, "add_generation_prompt": True}
     )
 
     # The generation prompt may open the block itself, or open and close it to
@@ -640,10 +658,156 @@ def normalize_message_roles(data: ChatCompletionRequest):
             message.role = "system"
 
 
-async def apply_chat_template(data: ChatCompletionRequest):
+def tool_choice_instruction(data: ChatCompletionRequest) -> Optional[str]:
+    """
+    The instruction that applies a chat completion's tool_choice for this reply
+    (see _with_turn_instruction), as the Messages API does: every tool stays in
+    the prompt, which renders them first, so dropping some would change the
+    prompt from its start and lose its cache. None for "auto". A choice the
+    tools can't satisfy is a 400, as in the OpenAI API.
+    """
+
+    choice = data.tool_choice
+    names = [tool.function.name for tool in data.tools or []]
+
+    def request_error(message: str) -> HTTPException:
+        return HTTPException(400, handle_request_error(message, exc_info=False).error.message)
+
+    if isinstance(choice, NamedToolChoice):
+        name = choice.function.name
+        if name not in names:
+            raise request_error(f"tool_choice: tool '{name}' is not in tools.")
+        return f"Call the {name} tool in this response."
+    if choice == "required":
+        if not names:
+            raise request_error('tool_choice: "required" needs at least one tool.')
+        return "Call one of the available tools in this response."
+    if choice == "none" and names:
+        return "Do not call any tools in this response; reply with text only."
+    return None
+
+
+def forced_tool_choice(choice) -> bool:
+    """Whether a tool_choice forces a call: "required", or a named tool."""
+
+    return choice == "required" or isinstance(choice, NamedToolChoice)
+
+
+def release_text_constraints(data: ChatCompletionRequest):
+    """
+    Under a forced tool_choice the reply is a tool call, which an output
+    constraint for text would make impossible: a JSON grammar refuses the
+    tool tag, and a retry meets the same grammar. As in the OpenAI API, where
+    response_format governs text replies, none is applied then.
+
+    A constraint the server forces (a sampler override with force) stays, as
+    forced overrides do: whether it leaves room for the call depends on the
+    grammar, and if it doesn't, the reply fails as not following the choice.
+    """
+
+    if not forced_tool_choice(data.tool_choice):
+        return
+    dropped = [
+        name
+        for name in ("json_schema", "regex_pattern", "grammar_string")
+        if getattr(data, name) and data.param_source(name) != "forced"
+    ]
+    if dropped:
+        xlogger.warning(
+            f"Not applying {', '.join(dropped)}: under a forced tool_choice the reply is "
+            "a tool call"
+        )
+        for name in dropped:
+            setattr(data, name, None)
+
+
+def _append_instruction(message: ChatCompletionMessage, text: str) -> ChatCompletionMessage:
+    """A copy of a user message with the instruction at its end."""
+
+    content = message.content
+    if isinstance(content, list):
+        content = content + [ChatCompletionTextPart(text=TURN_SEPARATOR + text)]
+    else:
+        content = (content + TURN_SEPARATOR if content else "") + text
+    return message.model_copy(update={"content": content})
+
+
+async def _with_turn_instruction(data: ChatCompletionRequest, text: str) -> list:
+    """
+    The request's messages with an instruction for this reply only, after
+    everything the client sends again, so the prompt before it (tools,
+    system prompt, history) and its cache are unchanged: appended to the
+    final user message, or added as one (after tool results, say). A
+    continued assistant message stays last. data.messages is left as it is.
+
+    Some templates render the turns before the latest user message
+    differently, as Qwen's with preserve_thinking false and GLM's with
+    clear_thinking drop their reasoning. An added message would then change
+    the history before it, so it is added only where the rendered history
+    stays the same; otherwise the instruction goes at the end of the latest
+    user message, which leaves the turns as they were. With no user message
+    to take it and a template that refuses the added one, the prompt goes
+    without it: a forced choice is still checked on the reply.
+    """
+
+    messages = data.messages
+    index = len(messages) - 1 if data.continue_final_message else len(messages)
+    previous = messages[index - 1] if index > 0 else None
+    if previous is not None and previous.role == "user":
+        return messages[: index - 1] + [_append_instruction(previous, text)] + messages[index:]
+
+    added = messages[:index] + [ChatCompletionMessage(role="user", content=text)] + messages[index:]
+    latest = next((i for i in range(index - 1, -1, -1) if messages[i].role == "user"), None)
+
+    history_vars = {**data.template_vars, "add_generation_prompt": False}
+
+    async def probe(probe_messages):
+        try:
+            text, _, _ = await format_messages_with_template(
+                probe_messages, history_vars, embed_images=False
+            )
+            return text
+        except Exception:
+            # The template refuses this turn sequence, perhaps a user message
+            # after tool results
+            return None
+
+    # With no history before it (a continued reply alone) there is none to keep
+    history = await probe(messages[:index]) if index else ""
+    extended = await probe(added[: index + 1])
+    if extended is not None and history is not None and extended.startswith(history):
+        return added
+    if latest is None:
+        if extended is not None:
+            return added
+        # Nowhere the template takes it, as in a history trimmed to tool
+        # results: the prompt goes without, and the reply is still checked
+        xlogger.warning(
+            "The template refuses a user message after this history, which has no earlier "
+            "one to take the tool_choice instruction; the prompt goes without it"
+        )
+        return messages
+
+    xlogger.debug(
+        "The template refuses or renders the history differently with another user "
+        "message; the tool_choice instruction goes at the end of the latest one instead"
+    )
+    return (
+        messages[:latest] + [_append_instruction(messages[latest], text)] + messages[latest + 1 :]
+    )
+
+
+# Between a user message and an instruction appended to it, as in the Messages API
+TURN_SEPARATOR = "\n\n"
+
+
+async def apply_chat_template(data: ChatCompletionRequest, turn_instruction: Optional[str] = None):
     """
     Compile the prompt and get any additional stop strings from the template.
     Template stop strings can be overriden by sampler overrides if force is true.
+
+    turn_instruction, when given, is added to the prompt for this reply alone
+    (see _with_turn_instruction): the chat endpoints apply tool_choice with it.
     """
 
     normalize_message_roles(data)
@@ -667,17 +831,26 @@ async def apply_chat_template(data: ChatCompletionRequest):
             original_final_message = data.messages[-1] if data.messages else None
             continued_message_text = _mark_continued_final_message(data)
 
+        messages = data.messages
+        if turn_instruction:
+            messages = await _with_turn_instruction(data, turn_instruction)
+
         continues_reasoning = _continued_field(data) == "reasoning_content"
         prompt, mm_embeddings, template_vars = await format_messages_with_template(
-            data.messages, data.template_vars
+            messages, data.template_vars
         )
 
         if continued_message_text is not None and not continues_reasoning:
-            # The copy of the final message now holds its content as
-            # rendered, sentinel tag last, for the start_in_reasoning guess
-            data._continued_text = data.messages[-1].content.removesuffix(
-                CONTINUE_FINAL_MESSAGE_TAG
+            # The final message's content as rendered, sentinel tag last, for
+            # the start_in_reasoning guess (found by the tag: tool results
+            # are sorted before rendering)
+            continued = next(
+                m["content"]
+                for m in reversed(template_vars["messages"])
+                if isinstance(m.get("content"), str)
+                and m["content"].endswith(CONTINUE_FINAL_MESSAGE_TAG)
             )
+            data._continued_text = continued.removesuffix(CONTINUE_FINAL_MESSAGE_TAG)
 
         if continued_message_text is not None:
             if (
@@ -686,7 +859,7 @@ async def apply_chat_template(data: ChatCompletionRequest):
                 and CONTINUE_FINAL_MESSAGE_TAG.strip() not in prompt
             ):
                 prompt, mm_embeddings, template_vars = await _open_reasoning_block(
-                    data, continued_message_text
+                    data, continued_message_text, messages
                 )
             else:
                 prompt = _cut_prompt_at_continue_tag(prompt, continued_message_text)
@@ -822,11 +995,28 @@ class _ChoiceOutput:
         param_types: Optional[dict] = None,
         streamer=None,
         start_in_reasoning: bool = False,
+        tool_choice=None,
+        parallel: bool = True,
+        tool_names: Optional[list] = None,
     ):
         self.tool_format = tool_format
         self.label = label
         self.param_types = param_types
         self.streamer = streamer
+
+        # tool_choice, applied by an instruction in the prompt and checked
+        # here: with a named tool, calls to others are dropped once it is
+        # called; parallel False keeps only the first call
+        self.named = tool_choice.function.name if isinstance(tool_choice, NamedToolChoice) else None
+        self.required = tool_choice == "required" or self.named is not None
+        self.parallel = parallel
+        # The tools a forced choice lets the model call: the named one, or any
+        # of the request's. None when the choice isn't forced
+        self.allowed = None
+        if self.named:
+            self.allowed = {self.named}
+        elif self.required:
+            self.allowed = set(tool_names or ())
 
         # The frames produced since the last take_frames()
         self.frames: list[dict] = []
@@ -892,9 +1082,10 @@ class _ChoiceOutput:
         # as text, unparsed
         self._close_run(parse=finish_reason == "stop")
         calls, finish_reason = self._settle(finish_reason)
+        self._check_choice(calls, finish_reason)
 
         # The held output goes out in order, with the text of runs whose calls
-        # aren't made
+        # aren't made (nor that of calls past the first with parallel False)
         for channel, text, is_run, logprobs in self.deferred:
             if not (is_run and calls):
                 _append_text_frame(self.frames, _DELTA_FIELDS[channel], text, logprobs)
@@ -977,12 +1168,62 @@ class _ChoiceOutput:
             return [], finish_reason
 
         if self.calls:
+            self.calls = self._forced_calls(self.calls)
+            if not self.parallel and len(self.calls) > 1:
+                xlogger.warning(
+                    f"{self.label}: keeping the first of {len(self.calls)} tool calls, as "
+                    "parallel_tool_calls is false"
+                )
+                self.calls = self.calls[:1]
             # Numbered within the choice, as OpenAI does
             for index, call in enumerate(self.calls):
                 call["index"] = index
             return self.calls, "tool_calls"
 
         return [], finish_reason
+
+    def _forced_calls(self, calls: list) -> list:
+        """
+        The calls a forced tool_choice lets out: those to the tools it allows,
+        and one alone for a named tool, as the OpenAI API makes. The client
+        must not run a tool it didn't choose, or a forced one twice. A reply
+        with no allowed call fails (ToolChoiceError), as the prompt instruction
+        makes the choice likely, not certain.
+        """
+
+        if self.allowed is None:
+            return calls
+
+        names = [c["function"]["name"] for c in calls]
+        kept = [c for c in calls if c["function"]["name"] in self.allowed]
+        if not kept:
+            raise ToolChoiceError(
+                f"tool_choice {self._choice_text()}, but the model called " + ", ".join(names)
+            )
+        if self.named:
+            kept = kept[:1]
+        if len(kept) < len(calls):
+            dropped = [c["function"]["name"] for c in calls if not any(c is k for k in kept)]
+            xlogger.warning(
+                f"{self.label}: dropping the calls to {', '.join(dropped)}, as tool_choice "
+                + self._choice_text()
+            )
+        return kept
+
+    def _choice_text(self) -> str:
+        if self.named:
+            return f"named {self.named}"
+        return "required one of " + ", ".join(sorted(self.allowed))
+
+    def _check_choice(self, calls: list, finish_reason: str):
+        """
+        Fail a reply that ended on its own without the call a forced
+        tool_choice requires (_forced_calls fails one with only calls it
+        doesn't allow). A reply cut off before its end keeps its finish.
+        """
+
+        if self.required and finish_reason == "stop":
+            raise ToolChoiceError(f"tool_choice {self._choice_text()}, but the model called none")
 
 
 def _resolve_reasoning_budget(data: ChatCompletionRequest, mc) -> tuple[Optional[int], str]:
@@ -1125,6 +1366,26 @@ async def iter_generation_events(
             stripped.append((channel, sub))
         return stripped
 
+    # With tool_choice "none" no call may come out. The tag parser is then
+    # given no tool tags, so a call the model writes stays text; a channel
+    # format's tool messages are turned back into text here, on the text
+    # channel they interrupt (which the parser marks before each)
+    tools_off = params.tool_choice == "none" and isinstance(parser, ChannelStreamParser)
+    text_channel = REASONING if start_in_reasoning_mode else CONTENT
+
+    def tools_as_text(events):
+        nonlocal text_channel
+        if not tools_off:
+            return events
+        converted = []
+        for channel, sub in events:
+            if channel == TOOL:
+                channel = text_channel
+            else:
+                text_channel = channel
+            converted.append((channel, sub))
+        return converted
+
     # Content token logprobs whose text the parser holds back (the possible
     # start of a tag): they wait for the packet that outputs it
     held_logprobs = []
@@ -1181,7 +1442,7 @@ async def iter_generation_events(
             if finish_reason:
                 events += parser.finish()
                 finished = True
-            events = strip_lead(events)
+            events = strip_lead(tools_as_text(events))
             logprobs = packet_logprobs(generation, content_chunk, held_out)
 
             if parser.in_reasoning != phase_applied and not finish_reason:
@@ -1219,7 +1480,7 @@ async def iter_generation_events(
             # The generation ended without a finish (its job cancelled): the
             # text the parser holds back, as the possible start of a tag, is
             # output all the same, as a last packet without a finish reason
-            events = strip_lead(parser.finish())
+            events = strip_lead(tools_as_text(parser.finish()))
             if events:
                 yield {
                     "generation": {},
@@ -1310,11 +1571,24 @@ async def _chat_stream_collector(
 
             if output is None:
                 tool_format = packet["tool_format"]
+                # Calls are dropped with parallel_tool_calls false (past the first)
+                # or a forced tool_choice (to tools it doesn't allow, and past the
+                # first for a named tool), so none may be streamed before the
+                # finish settles which go out
+                parallel = params.parallel_tool_calls is not False
+                settle_at_finish = not parallel or forced_tool_choice(params.tool_choice)
                 streamer = None
-                if streaming_mode and packet["use_tool"]:
+                if streaming_mode and packet["use_tool"] and not settle_at_finish:
                     streamer = make_delta_streamer(tool_format, param_types)
                 output = _ChoiceOutput(
-                    tool_format, label, param_types, streamer, start_in_reasoning_mode
+                    tool_format,
+                    label,
+                    param_types,
+                    streamer,
+                    start_in_reasoning_mode,
+                    tool_choice=params.tool_choice,
+                    parallel=parallel,
+                    tool_names=[tool.function.name for tool in params.tools or []],
                 )
 
             # Logprobs in the content span only, skipping chunks that contain a
@@ -1516,6 +1790,9 @@ async def stream_generate_chat_completion(
     except LoopDetectedError as exc:
         yield get_loop_detected_generator_error(str(exc))
 
+    except ToolChoiceError as exc:
+        yield get_tool_choice_generator_error(f"{request_tag(request)} {exc}")
+
     except Exception as e:
         xlogger.error("Error during chat completion", str(e), details=f"\n{str(e)}")
         yield get_generator_error("Chat completion aborted. Please check the server console.")
@@ -1597,6 +1874,12 @@ async def generate_chat_completion(
     except LoopDetectedError as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message
         raise LoopDetectedHTTPException(error_message) from exc
+
+    except ToolChoiceError as exc:
+        error_message = handle_request_error(
+            f"{request_tag(request)} {exc}", exc_info=False
+        ).error.message
+        raise ToolChoiceHTTPException(error_message) from exc
 
     except Exception as exc:
         error_message = handle_request_error(

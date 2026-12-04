@@ -34,6 +34,16 @@ class LoopDetectedError(RuntimeError):
     """
 
 
+class ToolChoiceError(RuntimeError):
+    """Raised when a chat completion reply doesn't follow its forced tool_choice.
+
+    tool_choice is applied by a prompt instruction, which makes the call likely
+    rather than certain. A reply without the required call, or with calls only
+    to tools other than the named one, fails with a server error the client
+    can retry, instead of being returned as if the choice were followed.
+    """
+
+
 class ContextLengthHTTPException(HTTPException):
     """HTTP error for OpenAI-compatible context overflow responses."""
 
@@ -97,6 +107,32 @@ async def loop_detected_exception_handler(
         status_code=exc.status_code,
         content=loop_detected_error_content(exc.detail),
     )
+
+
+class ToolChoiceHTTPException(HTTPException):
+    """HTTP error for a reply that didn't follow its forced tool_choice."""
+
+    def __init__(self, message: str):
+        super().__init__(status_code=500, detail=message)
+
+
+def tool_choice_error_content(message: str) -> dict:
+    """An OpenAI-style server error, which SDKs retry, as for a detected loop."""
+
+    return {
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "param": "tool_choice",
+            "code": "tool_choice_not_followed",
+        }
+    }
+
+
+async def tool_choice_exception_handler(
+    request: Request, exc: ToolChoiceHTTPException
+) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content=tool_choice_error_content(exc.detail))
 
 
 def validate_context_requirements(
