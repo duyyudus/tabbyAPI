@@ -143,7 +143,7 @@ def _compose_serialize_stream_chunk(
     # Only one choice in a streaming chunk
     choices = [choice]
     data = {
-        "id": f"chatcmpl-{request_id}",
+        "id": f"cmpl-{request_id}",
         "object": "text_completion",
         "choices": choices,
         "created": int(time()),
@@ -189,7 +189,7 @@ def _compose_serialize_stream_usage_chunk(
     }
     choices = [choice]
     data = {
-        "id": f"chatcmpl-{request_id}",
+        "id": f"cmpl-{request_id}",
         "object": "text_completion",
         "choices": choices,
         "created": int(time()),

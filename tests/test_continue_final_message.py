@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from common import model
 from endpoints.OAI.types.chat_completion import ChatCompletionMessage, ChatCompletionRequest
 from common.templating import PromptTemplate
+from endpoints.OAI.utils import chat_completion as cc_module
 from endpoints.OAI.utils.chat_completion import (
     CONTINUE_FINAL_MESSAGE_TAG,
     _chat_stream_collector,
@@ -355,6 +356,48 @@ class RenderedPromptTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as raised:
             await self.render(DROPS_REASONING, message, container={"reasoning": False})
         self.assertEqual(raised.exception.status_code, 422)
+
+
+class ContinuedImageTests(unittest.IsolatedAsyncioTestCase):
+    """
+    The start_in_reasoning guess skips the continued text, which has no
+    template structure. An image in it stands as a placeholder (no vision)
+    or an alias (vision) once rendered, so it counts that long: counted short,
+    the scan reached into the continued text and took its "<b>" for a
+    template tag, and the same reply went to content instead of reasoning.
+    """
+
+    THINKING = "<think>\n<b> tags would do, then"
+
+    async def starts_in_reasoning(self, parts, use_vision=False):
+        mc = container(
+            prompt_template=PromptTemplate("test", DROPS_REASONING),
+            use_vision=use_vision,
+            template_vars_default={},
+            template_vars_force={},
+            get_special_tokens=lambda: {},
+            hf_model=SimpleNamespace(add_bos_token=lambda: False),
+        )
+
+        async def add(wrapper, container, url):
+            wrapper.text_alias.append("<$EMB_1000000$>")
+
+        user = ChatCompletionMessage(role="user", content="hi")
+        data = continue_request(messages=[user, assistant(content=parts)])
+        with (
+            patch.object(model, "container", mc),
+            patch.object(cc_module.MultimodalEmbeddingWrapper, "add", add),
+        ):
+            prompt, _ = await apply_chat_template(data)
+            return _resolve_start_in_reasoning(prompt, data)
+
+    async def test_image_in_the_continued_text_counts_as_rendered(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        text = {"type": "text", "text": self.THINKING}
+        for use_vision in (False, True):
+            for parts in ([text], [text, image], [image, text]):
+                with self.subTest(use_vision=use_vision, parts=[p["type"] for p in parts]):
+                    self.assertTrue(await self.starts_in_reasoning(parts, use_vision))
 
 
 class ReasoningBudgetTests(unittest.IsolatedAsyncioTestCase):

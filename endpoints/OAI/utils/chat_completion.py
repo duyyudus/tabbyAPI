@@ -33,7 +33,7 @@ from endpoints.OAI.types.chat_completion import (
     REASONING_FIELDS,
     ChatCompletionLogprobs,
     ChatCompletionMessage,
-    ChatCompletionMessagePart,
+    ChatCompletionTextPart,
     ChatCompletionRequest,
     ChatCompletionRespChoice,
     ChatCompletionResponse,
@@ -110,13 +110,16 @@ def _user_suffix_len(data: ChatCompletionRequest) -> int:
     suffix_len = 0
 
     if data.continue_final_message and data.messages:
+        # As rendered, when apply_chat_template built the prompt: an image
+        # stands there as its placeholder or alias
+        rendered = data._continued_text
         content = data.messages[-1].content
-        if isinstance(content, str):
+        if rendered is not None:
+            suffix_len += len(rendered)
+        elif isinstance(content, str):
             suffix_len += len(content)
         elif isinstance(content, list):
-            suffix_len += sum(
-                len(part.text) for part in content if part.type == "text" and part.text
-            )
+            suffix_len += sum(len(part.text) for part in content if part.type == "text")
 
     if data.response_prefix and (data.add_generation_prompt or data.continue_final_message):
         suffix_len += len(data.response_prefix)
@@ -205,7 +208,7 @@ def _compose_response(
     usl = [get_usage_stats(g) for g in generations]
     usl = [u for u in usl if u is not None]
     response = ChatCompletionResponse(
-        id=f"cmpl-{request_id}",
+        id=f"chatcmpl-{request_id}",
         choices=choices,
         model=model_name,
         usage=(aggregate_usage_stats(usl) if return_usage and usl else None),
@@ -375,6 +378,9 @@ def _expose_reasoning(message: dict):
         message.pop("content", None)
 
 
+IMAGE_OMITTED = "[Image omitted: this model cannot view images]"
+
+
 async def format_messages_with_template(
     messages: List[ChatCompletionMessage],
     existing_template_vars: Optional[dict] = None,
@@ -386,13 +392,21 @@ async def format_messages_with_template(
 
     # Convert all messages to a dictionary representation
     message_dicts: List[dict] = []
-    for message in messages:
+    omitted: List[int] = []
+    for index, message in enumerate(messages):
         if isinstance(message.content, list):
             concatenated_content = ""
             for content in message.content:
                 if content.type == "text":
                     concatenated_content += content.text
-                elif content.type == "image_url" and mm_embeddings:
+                elif mm_embeddings is None:
+                    # Without vision the model is told an image was there, as
+                    # in the Messages API, so it doesn't answer as if it saw
+                    # none. Rejecting it would fail every later turn, as the
+                    # client keeps it in its history
+                    concatenated_content += IMAGE_OMITTED
+                    omitted.append(index)
+                else:
                     await mm_embeddings.add(model.container, content.image_url.url)
                     concatenated_content += mm_embeddings.text_alias[-1]
 
@@ -402,6 +416,15 @@ async def format_messages_with_template(
         message_dict = message.model_dump(exclude_none=True)
         _expose_reasoning(message_dict)
         message_dicts.append(message_dict)
+
+    if omitted:
+        # Replayed history repeats the same images every turn; only new ones
+        # warrant a warning
+        new = omitted[-1] == len(messages) - 1
+        (xlogger.warning if new else xlogger.debug)(
+            "Replaced images the loaded model cannot view with placeholders",
+            {"messages": ", ".join(str(index) for index in sorted(set(omitted)))},
+        )
 
     # Pre-template: convert tool_call arguments from JSON strings to dicts.
     # OpenAI-compatible clients (Kilo, Roo, etc.) send arguments as JSON
@@ -494,7 +517,7 @@ def _mark_continued_final_message(data: ChatCompletionRequest) -> str:
             )
         # A separate final part keeps the tag after any trailing image part.
         final_message.content = final_message.content + [
-            ChatCompletionMessagePart(type="text", text=CONTINUE_FINAL_MESSAGE_TAG)
+            ChatCompletionTextPart(text=CONTINUE_FINAL_MESSAGE_TAG)
         ]
     else:
         raise request_error(
@@ -648,6 +671,13 @@ async def apply_chat_template(data: ChatCompletionRequest):
         prompt, mm_embeddings, template_vars = await format_messages_with_template(
             data.messages, data.template_vars
         )
+
+        if continued_message_text is not None and not continues_reasoning:
+            # The copy of the final message now holds its content as
+            # rendered, sentinel tag last, for the start_in_reasoning guess
+            data._continued_text = data.messages[-1].content.removesuffix(
+                CONTINUE_FINAL_MESSAGE_TAG
+            )
 
         if continued_message_text is not None:
             if (

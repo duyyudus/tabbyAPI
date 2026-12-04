@@ -1,4 +1,11 @@
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 from time import time
 from typing import Literal, Union, List, Optional, Dict
 from uuid import uuid4
@@ -28,10 +35,18 @@ class ChatCompletionImageUrl(BaseModel):
     url: str
 
 
-class ChatCompletionMessagePart(BaseModel):
-    type: Literal["text", "image_url"] = "text"
-    text: Optional[str] = None
-    image_url: Optional[ChatCompletionImageUrl] = None
+class ChatCompletionTextPart(BaseModel):
+    type: Literal["text"] = "text"
+    text: str
+
+
+class ChatCompletionImagePart(BaseModel):
+    type: Literal["image_url"]
+    image_url: ChatCompletionImageUrl
+
+
+# Each part type requires the field it names; a part without a type is text
+ChatCompletionMessagePart = Union[ChatCompletionTextPart, ChatCompletionImagePart]
 
 
 # The names a message's reasoning goes by, the first being the one used here.
@@ -98,6 +113,10 @@ class ReasoningOptions(BaseModel):
 # Inherited from common request
 class ChatCompletionRequest(CommonCompletionRequest):
     messages: List[ChatCompletionMessage]
+
+    # The continued final message's content as rendered into the prompt (an
+    # image as its placeholder or alias), set by apply_chat_template
+    _continued_text: Optional[str] = PrivateAttr(default=None)
     prompt_template: Optional[str] = None
     add_generation_prompt: Optional[bool] = True
     template_vars: Optional[dict] = Field(
