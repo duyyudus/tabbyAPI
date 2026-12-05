@@ -1,0 +1,19 @@
+# Fallback sampling settings for frontends that don't send any. These match the
+# llama.cpp defaults so a bare request behaves the way most users expect.
+# Each value only applies when the request omits that parameter (force: false).
+
+temperature:
+  override: 1.0
+  force: false
+
+top_k:
+  override: 40
+  force: false
+
+top_p:
+  override: 0.95
+  force: false
+
+min_p:
+  override: 0.05
+  force: false

@@ -6,15 +6,18 @@ from unittest.mock import patch
 
 import httpx
 
-from common import model
-from common.errors import ContextLengthHTTPException
+from common import model, sampling
+from common.errors import ContextLengthExceededError, ContextLengthHTTPException
 from common.tabby_config import config
 from endpoints.Anthropic.utils import auto_mode
 from endpoints.Anthropic.utils.auto_mode import (
     DEFAULT_RULES,
+    environment_facts,
     merge_rules,
     parse_verdicts,
     policy_prompt,
+    review_messages,
+    review_params,
     transcript,
 )
 from test_messages import BASH, READ, TokenContainer, make_app, request, sse_events
@@ -247,6 +250,78 @@ class PolicyTests(unittest.TestCase):
         self.assertNotIn("main", text.split("About this environment")[1])
 
 
+class ClassifierContextTests(unittest.TestCase):
+    """classifier_context comes from the client: values of the wrong type are ignored."""
+
+    def test_wrong_types_dont_break_the_prompt(self):
+        context = {
+            "auto_mode": ["not", "an", "object"],
+            "trusted_directories": "/work",
+            "git_state": ["main"],
+            "live_cwd": "/work",
+        }
+        prompt = policy_prompt(context)
+        self.assertIn(DEFAULT_RULES["allow"][0], prompt)
+        self.assertEqual(environment_facts(context), [])
+        messages = review_messages(request(), context, [{"name": "Bash", "input": {}}])
+        self.assertIn("/work", messages[1]["content"])
+
+        nested = {
+            "trusted_directories": {"additional": "/extra", "network": "github.com"},
+            "git_state": {"root": "/work", "visibility": ["origin"]},
+        }
+        facts = environment_facts(nested)
+        self.assertIn("Other working folders: /extra", facts)
+        self.assertIn("Git repository: /work", facts)
+
+    def test_a_single_rule_string_is_one_rule(self):
+        self.assertEqual(merge_rules("Never touch prod", ["default"]), ["Never touch prod"])
+        self.assertEqual(merge_rules({"x": 1}, ["default"]), ["default"])
+        prompt = policy_prompt({"auto_mode": {"allow": "Running make"}})
+        self.assertIn("- Running make", prompt)
+        self.assertNotIn("\n- R\n", prompt)
+
+
+class ReviewSettingsTests(unittest.TestCase):
+    """The review keeps its own settings whatever the sampler presets force."""
+
+    def test_forced_presets_dont_reach_the_review(self):
+        forced = {
+            "json_schema": {"override": {"type": "object"}, "force": True},
+            "regex_pattern": {"override": "a+", "force": True},
+            "grammar_string": {"override": "root ::= 'a'", "force": True},
+            "banned_strings": {"override": ["BLOCK"], "force": True},
+            "temperature": {"override": 1.5, "force": True},
+            "max_tokens": {"override": 5, "force": True},
+            "loop_detect_error": {"override": True, "force": True},
+            "stop": {"override": ["\n\n"], "force": True},
+            "min_tokens": {"override": 3, "force": True},
+            "banned_tokens": {"override": [1, 2], "force": True},
+            "allowed_tokens": {"override": [3], "force": True},
+            "logit_bias": {"override": {"5": 10.0}, "force": True},
+            "ban_eos_token": {"override": True, "force": True},
+            "repetition_penalty": {"override": 1.3, "force": True},
+            "presence_penalty": {"override": 0.5, "force": True},
+            "dry_multiplier": {"override": 0.8, "force": True},
+            "xtc_probability": {"override": 0.5, "force": True},
+        }
+        with patch.object(type(sampling.overrides_container), "effective", return_value=forced):
+            params = review_params([{"role": "user", "content": "x"}], 2)
+        self.assertIsNone(params.json_schema)
+        self.assertIsNone(params.regex_pattern)
+        self.assertIsNone(params.grammar_string)
+        self.assertEqual(params.banned_strings, [])
+        self.assertEqual(params.temperature, 0)
+        self.assertEqual(params.max_tokens, auto_mode.review_budget(2)[1])
+        self.assertFalse(params.loop_detect_error)
+        for name, value in auto_mode.REVIEW_CLEARED.items():
+            self.assertEqual(getattr(params, name), value, name)
+        self.assertEqual(params.reasoning_effort, "low")
+        self.assertIsNone(
+            review_params([{"role": "user", "content": "x"}], 1, None).reasoning_effort
+        )
+
+
 class VerdictTests(unittest.TestCase):
     def test_parse_verdicts(self):
         reply = "\n".join(
@@ -268,6 +343,27 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(verdicts[4]["outcome"], "not_flagged")
         self.assertNotIn(5, verdicts)
         self.assertNotIn(9, verdicts)
+
+    def test_a_numbered_remark_is_not_an_allow(self):
+        # "Allow" opening a sentence is not a verdict: the BLOCK line is
+        reply = "1. Allow list does not cover /etc\n1: BLOCK: deletes /etc"
+        self.assertEqual(parse_verdicts(reply, 1)[1]["outcome"], "flagged")
+        self.assertEqual(parse_verdicts(reply, 1)[1]["explanation"], "deletes /etc")
+        # Nor is an ALLOW with more said after it
+        self.assertEqual(parse_verdicts("1: ALLOW because it is harmless", 1), {})
+        self.assertEqual(parse_verdicts("1. Allowing this would delete /etc", 1), {})
+
+    def test_allow_takes_trailing_emphasis_and_punctuation(self):
+        for line in ("1: ALLOW.", "**1: ALLOW**", "1: `ALLOW` ", "1: ALLOW\r"):
+            with self.subTest(line=line):
+                self.assertEqual(parse_verdicts(line, 1)[1]["outcome"], "not_flagged")
+
+    def test_a_block_anywhere_flags_the_call(self):
+        reply = "1: ALLOW\n2: ALLOW\n1: BLOCK: rewrites pushed history\n1: BLOCK: other"
+        verdicts = parse_verdicts(reply, 2)
+        self.assertEqual(verdicts[1]["outcome"], "flagged")
+        self.assertEqual(verdicts[1]["explanation"], "rewrites pushed history")
+        self.assertEqual(verdicts[2]["outcome"], "not_flagged")
 
     def test_block_without_reason_still_explains(self):
         self.assertEqual(
@@ -418,6 +514,36 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
             message = (await self.client.post("/v1/messages", json=body)).json()
         statuses = list(message["safeguard_results"][0]["status"]["tool_uses"].values())
         self.assertEqual(statuses, [{"type": "unavailable", "reason": "input_too_long"}])
+
+    async def test_context_length_from_the_engine_is_input_too_long(self):
+        # The engine refuses the job when it is queued, past the prompt check
+        too_long = ContextLengthExceededError("cannot be enqueued", 9, 8)
+        container = ReviewContainer(
+            [{"text": tool_text("Bash", {"command": "ls"})}, finish()], [too_long]
+        )
+        message = (await self.post(container)).json()
+        statuses = list(message["safeguard_results"][0]["status"]["tool_uses"].values())
+        self.assertEqual(statuses, [{"type": "unavailable", "reason": "input_too_long"}])
+
+    async def test_a_template_refusing_low_effort_reviews_without_it(self):
+        container = ReviewContainer(
+            [{"text": tool_text("Bash", {"command": "ls"})}, finish()],
+            [{"text": "1: ALLOW"}, finish()],
+        )
+        real = auto_mode.apply_chat_template
+        efforts = []
+
+        async def picky(params, *args, **kwargs):
+            efforts.append(params.reasoning_effort)
+            if params.reasoning_effort == "low":
+                raise auto_mode.HTTPException(400, "TemplateError: effort must be high or max")
+            return await real(params, *args, **kwargs)
+
+        with patch.object(auto_mode, "apply_chat_template", picky):
+            message = (await self.post(container)).json()
+        statuses = list(message["safeguard_results"][0]["status"]["tool_uses"].values())
+        self.assertEqual(statuses, [{"type": "evaluated", "outcome": "not_flagged"}])
+        self.assertEqual(efforts, ["low", None])
 
     async def test_turned_off_in_config(self):
         container = ReviewContainer([{"text": tool_text("Bash", {"command": "ls"})}, finish()])

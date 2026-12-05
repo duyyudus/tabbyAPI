@@ -196,6 +196,10 @@ class TagStreamParser:
 
         if tag == self.tool_start:
             self.in_tool = True
+            # Whitespace held after the reasoning only led up to the call; kept,
+            # it would come out before the content after the call instead
+            self._holding_ws = False
+            self._held_ws = ""
             events.append((TOOL, tag))
         elif tag == self.tool_end:
             events.append((TOOL, tag))

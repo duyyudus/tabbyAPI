@@ -31,6 +31,7 @@ from common.networking import (
     handle_request_error,
     request_tag,
     DisconnectHandler,
+    finish_request_tasks,
 )
 from common.utils import unwrap
 from endpoints.OAI.types.chat_completion import (
@@ -792,10 +793,17 @@ async def _with_turn_instruction(data: ChatCompletionRequest, text: str) -> list
             messages[:index] + [ChatCompletionMessage(role=role, content=text)] + messages[index:]
         )
         extended = await probe(added[role][: index + 1])
-        if extended is not None and history is not None and extended.startswith(history):
+        # Many templates render only a leading system message and skip any
+        # other without an error: the added turn must show up after the history
+        if (
+            extended is not None
+            and history is not None
+            and extended.startswith(history)
+            and text in extended[len(history) :]
+        ):
             return added[role]
         if role == "user":
-            takes_user = extended is not None
+            takes_user = extended is not None and text in extended
 
     latest = next((i for i in range(index - 1, -1, -1) if messages[i].role == "user"), None)
     if latest is not None:
@@ -2008,7 +2016,7 @@ async def stream_generate_chat_completion(
         yield get_generator_error("Chat completion aborted. Please check the server console.")
 
     finally:
-        await disconnect_handler.cleanup()
+        await finish_request_tasks(gen_tasks, disconnect_handler)
 
 
 async def generate_chat_completion(
@@ -2101,4 +2109,4 @@ async def generate_chat_completion(
         raise HTTPException(503, error_message) from exc
 
     finally:
-        await disconnect_handler.cleanup()
+        await finish_request_tasks(gen_tasks, disconnect_handler)

@@ -134,12 +134,13 @@ class PromptTemplate:
     async def from_file(cls, template_path: pathlib.Path):
         """Get a template from a jinja file."""
 
-        # Add the jinja extension if it isn't provided
+        # Add the jinja extension if it isn't provided. Appended, not swapped in for
+        # a suffix: in "qwen3.8-fixed" Path sees ".8-fixed" as one
         if template_path.suffix.endswith(".jinja"):
             template_name = template_path.name.split(".jinja")[0]
         else:
             template_name = template_path.name
-            template_path = template_path.with_suffix(".jinja")
+            template_path = template_path.with_name(f"{template_path.name}.jinja")
 
         if template_path.exists():
             async with aiofiles.open(template_path, "r", encoding="utf8") as raw_template_stream:

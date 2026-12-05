@@ -17,7 +17,11 @@ from common.auth import load_auth_keys
 from common.actions import run_subcommand
 from common.logger import setup_logger, xlogger
 from common.networking import port_bind_error
-from common.optional_dependencies import check_package_version, dependencies
+from common.optional_dependencies import (
+    check_package_version,
+    dependencies,
+    refresh_dependencies,
+)
 from common.signals import signal_handler
 from common.status_display import status_display
 from common.tabby_config import config
@@ -218,6 +222,9 @@ def entrypoint(
             raise SystemExit(f"ERROR: developer.exllamav3_path: {e}") from e
         xlogger.info(f"Using exllamav3 from {package}")
         xlogger.info(f"Using exllamav3_ext from {extension_origin() or 'nowhere (JIT build)'}")
+        # Found at import time without the checkout: an engine that is only there,
+        # not installed, would count as missing
+        refresh_dependencies()
 
     # branch to default paths if required
     if run_subcommand(args):

@@ -19,8 +19,10 @@ actions, so this is a guard against mistakes, not a security boundary.
 import json
 import re
 
+from fastapi import HTTPException
+
 from common import model
-from common.errors import ContextLengthHTTPException
+from common.errors import ContextLengthExceededError, ContextLengthHTTPException
 from common.logger import xlogger
 from common.tabby_config import config
 from endpoints.Anthropic.types.messages import (
@@ -54,10 +56,12 @@ HISTORY_STEP = 64
 # It can carry repository content, which is not the user's word.
 SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
 
-# "1: ALLOW", "**2: BLOCK**: reason", "3. block - reason", "- [4] Allow"; one line each
+# "1: ALLOW", "**2: BLOCK**: reason", "3. block - reason", "- [4] Allow"; one line each.
+# ALLOW ends its line: "1. Allow list does not cover /etc" is a numbered remark, not a
+# verdict, and taking it for one would let the call run.
 VERDICT = re.compile(
-    r"^[ \t>*`#\-\[]*(\d+)[\] \t*`]*[:.)\-]?[ \t*`]*(ALLOW|BLOCK)\b[ \t*`]*"
-    r"[:\-–—]?[ \t]*(.*)$",
+    r"^[ \t>*`#\-\[]*(\d+)[\] \t*`]*[:.)\-]?[ \t*`]*"
+    r"(?:(ALLOW)[ \t*`.!\r]*$|(BLOCK)\b[ \t*`]*[:\-–—]?[ \t]*(.*)$)",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -149,13 +153,21 @@ def requested_context(data):
     return None
 
 
+def _mapping(value):
+    """value if it is an object, else an empty one: classifier_context is the client's."""
+
+    return value if isinstance(value, dict) else {}
+
+
 def merge_rules(own, defaults):
     """
     Claude Code's settings semantics: an empty list keeps the defaults, "$defaults" puts
-    them at its position, and a list without it replaces them.
+    them at its position, and a list without it replaces them. A single string is one rule.
     """
 
-    if not own:
+    if isinstance(own, str):
+        own = [own]
+    if not own or not isinstance(own, list):
         return list(defaults)
     merged = []
     for entry in own:
@@ -177,30 +189,34 @@ def environment_facts(context):
     """Facts about the machine that change rarely, for the system prompt."""
 
     facts = []
-    trusted = context.get("trusted_directories") or {}
+    trusted = _mapping(context.get("trusted_directories"))
     primary = list(_paths([trusted.get("primary")]))
     if primary:
         facts.append(f"Primary working folder: {primary[0]}")
-    additional = list(_paths(trusted.get("additional")))
+    additional = trusted.get("additional")
+    additional = list(_paths(additional if isinstance(additional, list) else [additional]))
     if additional:
         facts.append(f"Other working folders: {', '.join(additional)}")
-    network = [item for item in trusted.get("network") or [] if isinstance(item, str)]
+    network = trusted.get("network")
+    if not isinstance(network, list):
+        network = []
+    network = [item for item in network if isinstance(item, str)]
     if network:
         facts.append(f"Trusted network destinations: {', '.join(network)}")
     for key, label in (("home_dir", "Home folder"), ("platform", "Platform")):
         if isinstance(context.get(key), str):
             facts.append(f"{label}: {context[key]}")
-    git = context.get("git_state") or {}
+    git = _mapping(context.get("git_state"))
     if isinstance(git.get("root"), str):
         facts.append(f"Git repository: {git['root']}")
-        remotes = (git.get("visibility") or {}).get("remotes")
+        remotes = _mapping(git.get("visibility")).get("remotes")
         if remotes:
             facts.append(f"Git remotes: {json.dumps(remotes, ensure_ascii=False)}")
     return facts
 
 
 def policy_prompt(context):
-    rules = context.get("auto_mode") or {}
+    rules = _mapping(context.get("auto_mode"))
     parts = [POLICY]
     for key, title in SECTIONS:
         entries = merge_rules(rules.get(key), DEFAULT_RULES[key])
@@ -293,7 +309,7 @@ def review_messages(data, context, calls, subagent=False):
         "</transcript>",
         "",
     ]
-    git = context.get("git_state") or {}
+    git = _mapping(context.get("git_state"))
     now = []
     if isinstance(context.get("live_cwd"), str):
         now.append(f"The agent's shell is in {context['live_cwd']}.")
@@ -325,17 +341,21 @@ def review_messages(data, context, calls, subagent=False):
 
 
 def parse_verdicts(text, count):
-    """Verdicts by call number; the first line for a number counts, others are ignored."""
+    """
+    Verdicts by call number. A call with any BLOCK line is flagged, with the first such
+    line's reason, whatever other lines say about it: a reply that contradicts itself
+    doesn't let the call run.
+    """
 
     verdicts = {}
     for match in VERDICT.finditer(text):
         number = int(match.group(1))
-        if not 1 <= number <= count or number in verdicts:
+        if not 1 <= number <= count:
             continue
-        if match.group(2).upper() == "ALLOW":
-            verdicts[number] = {"type": "evaluated", "outcome": "not_flagged"}
-        else:
-            reason = match.group(3).strip().strip("*`").strip()
+        if match.group(2):
+            verdicts.setdefault(number, {"type": "evaluated", "outcome": "not_flagged"})
+        elif verdicts.get(number, {}).get("outcome") != "flagged":
+            reason = match.group(4).strip().strip("*`").strip()
             verdicts[number] = {
                 "type": "evaluated",
                 "outcome": "flagged",
@@ -354,8 +374,35 @@ def result(status):
 
 # The reviewer thinks before it answers (it catches what a quick look misses, such as a
 # base64 payload). Some templates think whatever enable_thinking says, so the reasoning is
-# capped by a budget, past which the model is made to answer.
-REVIEW_SETTINGS = {"temperature": 0, "enable_thinking": True, "reasoning_effort": "low"}
+# capped by a budget, past which the model is made to answer. A template that refuses
+# reasoning_effort "low" gets the review without it.
+REVIEW_SETTINGS = {"temperature": 0, "enable_thinking": True}
+REVIEW_EFFORT = "low"
+
+# Sampler presets are for client requests. The review answers in a fixed line format, greedily:
+# a text constraint, stop string, token ban or bias from a preset (even a forced one) could make
+# that format impossible or cut it short, and penalties would steer a greedy pick away from
+# repeating ALLOW on the next line. (Reasoning-phase overrides from the sampling config still
+# apply to the review's reasoning, which is not read.)
+REVIEW_CLEARED = {
+    "json_schema": None,
+    "regex_pattern": None,
+    "grammar_string": None,
+    "banned_strings": [],
+    "stop": [],
+    "min_tokens": 0,
+    "banned_tokens": [],
+    "allowed_tokens": [],
+    "logit_bias": None,
+    "ban_eos_token": False,
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "dry_multiplier": 0.0,
+    "xtc_probability": 0.0,
+    "mirostat_mode": 0,
+    "loop_detect_error": False,
+}
 
 
 def review_budget(count):
@@ -365,18 +412,36 @@ def review_budget(count):
     return reasoning, reasoning + 96 * count + 64
 
 
-async def generate_review(messages, count, request_id, disconnect):
+def review_params(messages, count, effort=REVIEW_EFFORT):
     reasoning, max_tokens = review_budget(count)
+    own = {"max_tokens": max_tokens, "reasoning_budget_tokens": reasoning, **REVIEW_SETTINGS}
     params = ChatCompletionRequest(
         messages=messages,
         n=1,
-        max_tokens=max_tokens,
-        reasoning_budget_tokens=reasoning,
         tool_choice="none",
         add_generation_prompt=True,
-        **REVIEW_SETTINGS,
+        **own,
+        **({"reasoning_effort": effort} if effort else {}),
     )
-    prompt, embeddings = await apply_chat_template(params)
+    # Forced sampler overrides were laid over the request: the review's own settings win
+    for name, value in {**REVIEW_CLEARED, **own}.items():
+        setattr(params, name, value)
+    return params
+
+
+async def generate_review(messages, count, request_id, disconnect):
+    params = review_params(messages, count)
+    try:
+        prompt, embeddings = await apply_chat_template(params)
+    except HTTPException as exc:
+        if exc.status_code != 400:
+            raise
+        xlogger.warning(
+            f"Auto mode review: the template refused reasoning_effort {REVIEW_EFFORT!r}; "
+            "reviewing without it"
+        )
+        params = review_params(messages, count, effort=None)
+        prompt, embeddings = await apply_chat_template(params)
     model.check_context_length(prompt, params, embeddings)
     source = iter_generation_events(
         f"{request_id}-review",
@@ -418,7 +483,8 @@ async def review_calls(data, context, calls, request_id, disconnect, subagent=Fa
             verdicts = parse_verdicts(reply, len(judged))
             if len(verdicts) < len(judged):
                 xlogger.warning("Auto mode review: no verdict for some calls", {"reply": reply})
-        except ContextLengthHTTPException:
+        except (ContextLengthHTTPException, ContextLengthExceededError):
+            # Before generation (the prompt check), or from the engine when the job is queued
             reason = "input_too_long"
             xlogger.warning("Auto mode review: the transcript is too long for the context")
         except Exception as exc:

@@ -3,6 +3,7 @@ errors are client errors. No model weights or GPU required."""
 
 import base64
 import io
+import math
 import unittest
 from types import SimpleNamespace
 
@@ -10,7 +11,13 @@ from fastapi import HTTPException
 from PIL import Image
 
 from backends.exllamav3 import vision
-from backends.exllamav3.vision import MAX_IMAGE_ASPECT, MIN_IMAGE_SIDE, fit_image
+from backends.exllamav3.vision import (
+    MAX_FITTED_PIXELS,
+    MAX_IMAGE_ASPECT,
+    MAX_PADDED_LONG_SIDE,
+    MIN_IMAGE_SIDE,
+    fit_image,
+)
 from common.image_util import get_image
 
 
@@ -47,6 +54,30 @@ class FitImageTests(unittest.TestCase):
                 colours = {colour for _, colour in fitted.getcolors()}
                 self.assertEqual(colours, {(0, 0, 0), (255, 255, 255)})
                 self.assertEqual(fitted.getpixel((0, 0)), (255, 255, 255))
+
+    def test_extreme_thin_images_are_shrunk_before_padding(self):
+        # Unchecked, a 1 x 1,000,000 strip would be padded to a 30 GB canvas
+        for size in ((1_000_000, 1), (3, 400_000)):
+            with self.subTest(size=size):
+                fitted = fit_image(Image.new("RGB", size, "black"))
+                short, long = min(fitted.size), max(fitted.size)
+                self.assertLessEqual(fitted.width * fitted.height, MAX_FITTED_PIXELS)
+                self.assertEqual(long, MAX_PADDED_LONG_SIDE)
+                self.assertGreaterEqual(short, MIN_IMAGE_SIDE)
+                self.assertLessEqual(long, short * MAX_IMAGE_ASPECT)
+                # Orientation kept
+                self.assertEqual(fitted.width > fitted.height, size[0] > size[1])
+                self.assertIn((0, 0, 0), {colour for _, colour in fitted.getcolors()})
+
+    def test_padded_long_side_is_the_largest_that_fits(self):
+        def padded(long):
+            return long * math.ceil(long / MAX_IMAGE_ASPECT)
+
+        self.assertLessEqual(padded(MAX_PADDED_LONG_SIDE), MAX_FITTED_PIXELS)
+        self.assertGreater(padded(MAX_PADDED_LONG_SIDE + 1), MAX_FITTED_PIXELS)
+        # Below the limit, thin images are padded at full size as before
+        fitted = fit_image(Image.new("RGB", (MAX_PADDED_LONG_SIDE, 1), "black"))
+        self.assertEqual(fitted.width, MAX_PADDED_LONG_SIDE)
 
     def test_transparency_becomes_white(self):
         icon = Image.new("RGBA", (16, 16), (0, 0, 0, 0))

@@ -1,5 +1,6 @@
 """Common utility functions"""
 
+import anyio
 import asyncio
 import itertools
 import json
@@ -130,6 +131,9 @@ class DisconnectHandler:
         self.description = description
 
         self._reported = False
+        # Set by cleanup(): the request is over, so work registered afterwards is
+        # cleaned up at once instead of waiting for a cleanup that already ran
+        self._closed = False
         self._watcher = asyncio.create_task(self._watch())
 
     async def _watch(self):
@@ -176,11 +180,23 @@ class DisconnectHandler:
         raise asyncio.CancelledError(f"{self.description}: client disconnected")
 
     async def add_cleanup_task(self, key, func, args):
+        if self._closed:
+            # The request was cleaned up while this work was starting (its response
+            # ended or was cancelled first): nothing would run the task later, so it
+            # runs now, e.g. cancelling a job that would otherwise generate for nobody
+            await self._run_cleanup_task(func, args)
+            return
+
         # Intentionally strict
         assert key not in self.cleanup_tasks
         self.cleanup_tasks[key] = (func, args)
 
     async def finish(self, key):
+        if self._closed:
+            # cleanup() took (or is running) the task already
+            self.cleanup_tasks.pop(key, None)
+            return
+
         # Intentionally strict
         del self.cleanup_tasks[key]
 
@@ -189,12 +205,50 @@ class DisconnectHandler:
 
         return key in self.cleanup_tasks
 
-    # Safe to call redundantly, each cleanup task must be called exactly once
     async def cleanup(self):
+        """
+        Runs every scheduled cleanup task exactly once and stops watching the request.
+        Safe to call redundantly, also concurrently (several choices of one request): each
+        call takes tasks off the schedule before running them. A failing task doesn't keep
+        the others from running.
+        """
+
+        self._closed = True
         self._watcher.cancel()
-        for func, args in self.cleanup_tasks.values():
-            await func(*args)
-        self.cleanup_tasks = {}
+        while self.cleanup_tasks:
+            key = next(iter(self.cleanup_tasks))
+            func, args = self.cleanup_tasks.pop(key)
+            await self._run_cleanup_task(func, args)
+
+    async def _run_cleanup_task(self, func, args):
+        # Shielded for every caller: a stream ends by cancelling its task group
+        # (sse_starlette), and a task that frees a job and its cache pages must
+        # finish even if it awaits
+        with anyio.CancelScope(shield=True):
+            try:
+                await func(*args)
+            except Exception as exc:
+                logger.warning(f"{self.description}: cleanup task failed: {exc}")
+
+
+async def finish_request_tasks(tasks: list, disconnect_handler: DisconnectHandler):
+    """
+    Ends a request's generation tasks and runs its cleanup, at the end of its response.
+
+    sse_starlette ends a stream by cancelling its task group, so this runs shielded from
+    that cancellation. Cleanup runs first, so that a task still starting its job (waiting
+    for a model load, encoding the prompt) cancels it as soon as it registers; the tasks
+    are then cancelled, which also cancels a job they are consuming, and awaited.
+    """
+
+    with anyio.CancelScope(shield=True):
+        try:
+            await disconnect_handler.cleanup()
+        finally:
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def request_disconnect_loop(request: Request):

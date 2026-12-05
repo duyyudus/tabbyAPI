@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import gc
+import math
 import pathlib
 import re
 import time
@@ -207,6 +208,19 @@ def disk_cache_kwargs(memory_config) -> dict:
     }
 
 
+def _finite_logprob(value):
+    """
+    A logprob JSON can carry. A token the sampler was made to pick (forced by a
+    reasoning budget, or allowed only by a grammar) can have no probability at all,
+    and JSON has no -Infinity: FastAPI refuses to send it (a 500) and a stream would
+    carry it as a bare -Infinity that strict parsers reject.
+    """
+
+    if value is None or math.isfinite(value):
+        return value
+    return -1000.0
+
+
 def _describe_reasoning_settings(reasoning_params: BaseSamplerRequest) -> str:
     """The reasoning-phase overrides as "name: value (source)" items."""
 
@@ -404,11 +418,6 @@ class ExllamaV3Container:
                     "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers "
                     "or cpu_moe_split_experts."
                 )
-
-        # The engine pins this process to a core or two while its expert worker
-        # runs; keep torch's own thread pool within them (restored on unload)
-        if self.config.infer_params.moe_cpu_offload or self.config.infer_params.moe_cpu_split:
-            self.host_torch_threads = cap_host_torch_threads()
 
         # Load an n-gram embedding table (PLE models) fully into system RAM
         # instead of streaming rows from disk per forward. Must be set before
@@ -943,6 +952,13 @@ class ExllamaV3Container:
             summary = ", ".join(parts)
         xlogger.info(f"Response parsing: {summary}")
 
+        # The engine pins this process to a core or two while its expert worker
+        # runs; keep torch's own thread pool within them (restored on unload).
+        # Last, once nothing above can fail: a container whose create() raises is
+        # never unloaded, so a cap set earlier would outlive it
+        if self.config.infer_params.moe_cpu_offload or self.config.infer_params.moe_cpu_split:
+            self.host_torch_threads = cap_host_torch_threads()
+
         return self
 
     # Enforce a multiple of 256 for cache size
@@ -1443,6 +1459,7 @@ class ExllamaV3Container:
 
         # Used when shutting down the server
         do_shutdown = kwargs.get("shutdown")
+        tearing_down = False
 
         try:
             if not do_shutdown:
@@ -1450,6 +1467,8 @@ class ExllamaV3Container:
 
                 # Wait for other jobs to finish
                 await self.wait_for_jobs(kwargs.get("skip_wait"))
+
+            tearing_down = True
 
             # Clear the image embedding cache
             clear_image_embedding_cache()
@@ -1477,16 +1496,16 @@ class ExllamaV3Container:
                 self.vision_model.unload()
                 self.vision_model = None
 
-            # Give torch its full thread pool back once the CPU MoE worker is gone
-            if self.host_torch_threads is not None:
-                torch.set_num_threads(self.host_torch_threads)
-                self.host_torch_threads = None
-
             gc.collect()
             torch.cuda.empty_cache()
 
             xlogger.info("Model unloaded.")
         finally:
+            # Give torch its full thread pool back once the CPU MoE worker is gone,
+            # also when releasing a module failed part way
+            if tearing_down and self.host_torch_threads is not None:
+                torch.set_num_threads(self.host_torch_threads)
+                self.host_torch_threads = None
             if not do_shutdown:
                 self.load_lock.release()
 
@@ -1753,6 +1772,7 @@ class ExllamaV3Container:
             Generation chunks
         """
 
+        registered = False
         try:
             # Wait for load lock to be freed before processing
             # Mainly used for loras and other operations where the class is available
@@ -1767,6 +1787,7 @@ class ExllamaV3Container:
 
             # Mark that the job is running
             self.active_job_ids[request_id] = None
+            registered = True
 
             # Yield from the internal generator
             async for generation_chunk in self.generate_gen(
@@ -1782,8 +1803,11 @@ class ExllamaV3Container:
             ):
                 yield generation_chunk
         finally:
-            # Clean up and remove the job from active IDs
-            del self.active_job_ids[request_id]
+            # Clean up and remove the job from active IDs. Not if it never got there
+            # (cancelled while waiting for a load, or refused during an unload): the
+            # error that ended it must surface, not a KeyError
+            if registered:
+                self.active_job_ids.pop(request_id, None)
 
     async def _explore_job(
         self,
@@ -2202,7 +2226,7 @@ class ExllamaV3Container:
             # Prob for sampled token
             _token_id = token_ids[0, i].item()
             _token_str = vocab[_token_id]
-            _logprob = token_logprobs[0, i].item()
+            _logprob = _finite_logprob(token_logprobs[0, i].item())
             c = ChatCompletionLogprob(
                 token=_token_str,
                 token_id=_token_id,
@@ -2218,7 +2242,7 @@ class ExllamaV3Container:
                     ChatCompletionLogprobLeaf(
                         token=vocab[t],
                         token_id=t,
-                        logprob=-1000.0 if p == float("-inf") else p,
+                        logprob=_finite_logprob(p),
                         bytes=self.logprob_bytes(t, vocab[t]),
                     )
                     for t, p in zip_longest(_top_tokens, _top_logprobs)

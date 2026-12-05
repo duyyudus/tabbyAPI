@@ -175,7 +175,9 @@ pyrightconfig.json
 
 # End of https://www.toptal.com/developers/gitignore/api/python
 
-# User configuration
+# User configuration. The config_*.yml files of the measured setups are tracked;
+# config.yml is a local override of the defaults
+config.yml
 api_tokens.yml
 
 # Models folder
@@ -201,6 +203,10 @@ templates/*
 sampler_overrides/*
 !sampler_overrides/sample_preset.yml
 !sampler_overrides/safe_defaults.yml
+# Presets the tracked config_*.yml files name
+!sampler_overrides/ds4.1.yml
+!sampler_overrides/glm5.3.yml
+!sampler_overrides/qwen3.8.yml
 
 # Gpu lib preferences file
 gpu_lib.txt

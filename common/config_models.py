@@ -943,10 +943,12 @@ class MemoryConfig(BaseConfigModel):
     sysmem_recurrent_cache: Optional[int] = Field(
         4096,
         description=("Max size of recurrent cache in system memory, in MB (default: 4096)"),
+        ge=0,
     )
     sysmem_kv_cache: Optional[int] = Field(
         0,
         description=("Size of system memory second-tier K/V cache, in MB (default: 0)"),
+        ge=0,
     )
     disk_cache_dir: Optional[str] = Field(
         None,

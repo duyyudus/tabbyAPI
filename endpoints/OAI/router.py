@@ -125,8 +125,8 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
         if data.response_format.type == "json_schema":
             data.json_schema = data.response_format.json_schema
 
+    disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} completions")
     try:
-        disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} completions")
         await disconnect_handler.poll()
         model.check_context_length(prompt, data)
 
@@ -142,7 +142,14 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
             return response
 
     except (CancelledError, InvalidStateError) as ex:
+        await disconnect_handler.cleanup()
         raise HTTPException(422, "/v1/completions request cancelled by user.") from ex
+
+    except BaseException:
+        # A request refused before its response (a prompt over the context
+        # length) must not leave the disconnect watcher behind
+        await disconnect_handler.cleanup()
+        raise
 
 
 # Continuations endpoint
@@ -161,13 +168,16 @@ async def continuations_request(
     await check_model_container()
     model.check_context_length(data.prompt, data)
 
+    disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} continuations")
     try:
-        disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} continuations")
         await disconnect_handler.poll()
         return await generate_continuations(data, request, disconnect_handler)
 
     except (CancelledError, InvalidStateError) as ex:
         raise HTTPException(422, "/v1/continuations request cancelled by user.") from ex
+
+    finally:
+        await disconnect_handler.cleanup()
 
 
 # Chat completions endpoint
@@ -227,8 +237,8 @@ async def chat_completion_request(
     # A forced tool call must not meet a grammar for text
     release_text_constraints(data)
 
+    disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} chat/completions")
     try:
-        disconnect_handler = DisconnectHandler(request, f"{request_tag(request)} chat/completions")
         await disconnect_handler.poll()
 
         if data.stream and not config.developer.disable_request_streaming:
@@ -246,7 +256,14 @@ async def chat_completion_request(
             return response
 
     except (CancelledError, InvalidStateError) as ex:
+        await disconnect_handler.cleanup()
         raise HTTPException(422, "/v1/chat/completions request cancelled by user.") from ex
+
+    except BaseException:
+        # A request refused before its response (a prompt over the context
+        # length) must not leave the disconnect watcher behind
+        await disconnect_handler.cleanup()
+        raise
 
 
 # Decision endpoints: typed questions answered from the model's next-token

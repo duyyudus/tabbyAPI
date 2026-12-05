@@ -97,19 +97,8 @@ class TabbyConfig(TabbyConfigModel):
     def load(self, arguments: Optional[dict] = None):
         """Synchronously loads the global application config"""
 
-        # config is applied in order of items in the list
         arguments_dict = unwrap(arguments, {})
-        configs = [self._from_environment(), self._from_args(arguments_dict)]
-
-        # If actions aren't present, also look from the file
-        # TODO: Change logic if file loading requires actions in the future
-        if not arguments_dict.get("actions"):
-            configs.insert(0, self._from_file(pathlib.Path("config.yml")))
-
-        # Remove None (aka unset) values from the configs and merge them together
-        # This should be less expensive than pruning the entire merged dictionary
-        configs = filter_none_values(configs)
-        merged_config = deep_merge_dicts(*configs)
+        merged_config = self._merged_sources(arguments_dict)
 
         # Validate and update config
         merged_config_model = TabbyConfigModel.model_validate(merged_config)
@@ -210,23 +199,46 @@ class TabbyConfig(TabbyConfigModel):
 
         return unwrap(cfg, {})
 
-    def _from_args(self, args: dict):
-        """loads config from the provided arguments"""
-        cfg = {}
+    def _merged_sources(self, args: dict) -> dict:
+        """
+        The config sources merged, each laid over the ones before it: the config file
+        (the one given with --config, else config.yml), then TABBY_* environment
+        variables, then command line values. A --config file replaces config.yml rather
+        than being laid over it, so a key it leaves blank or out takes its default, not
+        config.yml's value.
+        """
 
-        config_override = args.get("config", {}).get("config", None)
+        configs = [self._config_file(args), self._from_environment(), self._from_args(args)]
+
+        # Remove None (aka unset) values from the configs and merge them together
+        # This should be less expensive than pruning the entire merged dictionary
+        return deep_merge_dicts(*filter_none_values(configs))
+
+    def _config_file(self, args: dict) -> dict:
+        """The config file's values: the --config file, else config.yml."""
+
+        config_override = (args.get("config") or {}).get("config")
         if config_override:
             logger.info(f"Using config file {config_override}")
-            cfg = self._from_file(pathlib.Path(config_override))
+            return self._from_file(pathlib.Path(config_override))
 
-        # Command line values are laid over the config file
+        # config.yml is read only when no action (such as exporting the OpenAPI spec)
+        # is being run instead of the server
+        if not args.get("actions"):
+            return self._from_file(pathlib.Path("config.yml"))
+
+        return {}
+
+    def _from_args(self, args: dict):
+        """The values given as command line options"""
+
         overrides = {}
         for key in TabbyConfigModel.model_fields.keys():
             override = args.get(key)
             if override:
                 overrides[key] = override
 
-        return deep_merge_dicts(cfg, overrides)
+        return overrides
 
     def _from_environment(self):
         """loads configuration from environment variables"""

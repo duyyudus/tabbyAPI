@@ -122,3 +122,39 @@ def test_already_imported_elsewhere_is_rejected(tmp_path):
         """
     )
     assert out == "refused"
+
+
+def test_dependencies_are_found_again_after_the_checkout(tmp_path):
+    # An engine that is only in the checkout counted as missing: dependencies is
+    # computed when main.py imports it, before the config names the checkout.
+    # The refresh updates the object that other modules already hold
+    root = _make_checkout(tmp_path)
+    out = _run(
+        f"""
+        from common import optional_dependencies as od
+        held = od.dependencies
+        held.exllamav3 = False  # as found at import time, with no engine installed
+        from common.exllamav3_override import use_exllamav3_checkout
+        use_exllamav3_checkout({str(root)!r})
+        od.refresh_dependencies()
+        print(held is od.dependencies, held.exllamav3, held.inference == held.torch)
+        """
+    )
+    assert out == "True True True"
+
+
+def test_version_lookups_are_redone_after_the_checkout(tmp_path):
+    root = _make_checkout(tmp_path)
+    (root / "exllamav3" / "version.py").write_text('__version__ = "9.9.9"\n')
+    out = _run(
+        f"""
+        from common import optional_dependencies as od
+        before = od.package_version_info("exllamav3")
+        from common.exllamav3_override import use_exllamav3_checkout
+        use_exllamav3_checkout({str(root)!r})
+        od.refresh_dependencies()
+        after = od.package_version_info("exllamav3")
+        print(after["version"] if after else None, (before or {{}}).get("version") != "9.9.9")
+        """
+    )
+    assert out.startswith("9.9.9 True")

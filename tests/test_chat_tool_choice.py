@@ -694,6 +694,35 @@ class TemplateRefusalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(prompt.endswith("<|tool|>Sunny<|end|><|assistant|>"))
 
 
+# Refuses a user turn after tool results, and like many stock templates (Llama
+# 3.x, DeepSeek V3/R1, Gemma, Mistral) renders only a leading system message,
+# skipping any other without an error
+LEADING_SYSTEM_TEMPLATE = STRICT_TEMPLATE.replace(
+    "<|{{ m.role }}|>{{ m.content }}<|end|>",
+    "{% if m.role != 'system' or loop.first %}<|{{ m.role }}|>{{ m.content }}<|end|>{% endif %}",
+)
+
+
+class SkippedSystemMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_a_system_message_the_template_skips_doesnt_take_it(self):
+        prompt = await render_with(LEADING_SYSTEM_TEMPLATE, TOOL_FOLLOW_UP, "required")
+        self.assertIn(
+            "<|user|>Weather in Paris?\n\nCall one of the available tools in this response.<|end|>",
+            prompt,
+        )
+        self.assertTrue(prompt.endswith("<|tool|>Sunny<|end|><|assistant|>"))
+
+    async def test_with_no_user_message_the_prompt_goes_without(self):
+        prompts = {}
+        with patch.object(cc.xlogger, "warning") as warning:
+            for choice in ("auto", "required"):
+                prompts[choice] = await render_with(
+                    LEADING_SYSTEM_TEMPLATE, TOOL_FOLLOW_UP[1:], choice
+                )
+        self.assertEqual(prompts["required"], prompts["auto"])
+        self.assertTrue(any("goes without it" in str(c.args[0]) for c in warning.call_args_list))
+
+
 class TrimmedHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_system_message_takes_it(self):
         # Only a tool call and its result: no user message to take the instruction

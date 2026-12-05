@@ -29,6 +29,7 @@ from common.networking import (
     handle_request_error,
     request_tag,
     DisconnectHandler,
+    finish_request_tasks,
 )
 from endpoints.OAI.types.chat_completion import ChatCompletionLogprobs
 from endpoints.OAI.types.completion import (
@@ -433,7 +434,7 @@ async def stream_generate_completion(
         yield get_generator_error("Completion aborted. Please check the server console.")
 
     finally:
-        await disconnect_handler.cleanup()
+        await finish_request_tasks(gen_tasks, disconnect_handler)
 
 
 async def generate_continuations(
@@ -561,4 +562,4 @@ async def generate_completion(
         raise HTTPException(503, error_message) from exc
 
     finally:
-        await disconnect_handler.cleanup()
+        await finish_request_tasks(gen_tasks, disconnect_handler)

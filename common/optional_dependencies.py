@@ -13,7 +13,7 @@ from pydantic import BaseModel, computed_field
 
 
 # Declare the exported parts of this module
-__all__ = ["dependencies"]
+__all__ = ["dependencies", "refresh_dependencies"]
 
 
 class DependenciesModel(BaseModel):
@@ -86,6 +86,20 @@ def check_package_version(package_name: str, required_version_str: str):
 
 
 dependencies = get_installed_deps()
+
+
+def refresh_dependencies():
+    """
+    Look for the optional dependencies again, after a change to where packages are found
+    (developer.exllamav3_path makes a source checkout importable). Updated in place:
+    modules hold this object from their imports.
+    """
+
+    found = get_installed_deps()
+    for name in DependenciesModel.model_fields:
+        setattr(dependencies, name, getattr(found, name))
+    # A version looked up before the change would describe the package found then
+    package_version_info.cache_clear()
 
 
 @functools.cache

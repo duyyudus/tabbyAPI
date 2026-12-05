@@ -32,6 +32,25 @@ DEFAULT_CACHE_MB = 1024
 MIN_IMAGE_SIDE = 64
 MAX_IMAGE_ASPECT = 100
 
+# Padding a thin image to MAX_IMAGE_ASPECT grows its area with the square of its long
+# side: a 1 x 1,000,000 strip, a few KB as a PNG and far below PIL's decompression bomb
+# limit, would become a 10,000 x 1,000,000 canvas (30 GB). Such an image is shrunk
+# first, so that its padded canvas holds at most this many pixels; preprocessors
+# reduce an image to fewer pixels than that anyway.
+MAX_FITTED_PIXELS = 4096 * 4096
+
+
+def _max_padded_long_side() -> int:
+    """The longest side whose canvas padded to MAX_IMAGE_ASPECT fits MAX_FITTED_PIXELS."""
+
+    long = math.isqrt(MAX_FITTED_PIXELS * MAX_IMAGE_ASPECT)
+    while long * math.ceil(long / MAX_IMAGE_ASPECT) > MAX_FITTED_PIXELS:
+        long -= 1
+    return long
+
+
+MAX_PADDED_LONG_SIDE = _max_padded_long_side()
+
 
 def fit_image(image: Image.Image) -> Image.Image:
     """
@@ -51,6 +70,14 @@ def fit_image(image: Image.Image) -> Image.Image:
         image.paste(rgba, (0, 0), rgba)
 
     if long > short * MAX_IMAGE_ASPECT:
+        if long > MAX_PADDED_LONG_SIDE:
+            # Shrink before padding, keeping the shape (see MAX_FITTED_PIXELS)
+            short = max(1, round(short * MAX_PADDED_LONG_SIDE / long))
+            long = MAX_PADDED_LONG_SIDE
+            size = (long, short) if width >= height else (short, long)
+            image = image.resize(size, Image.Resampling.BOX)
+            width, height = size
+
         # Widen the short side with white margins, the image centred
         short = math.ceil(long / MAX_IMAGE_ASPECT)
         size = (long, short) if width >= height else (short, long)

@@ -239,6 +239,23 @@ class HeldTextTests(unittest.TestCase):
         self.assertEqual(parser.feed("b"), [(CONTENT, "\n\nb")])
         self.assertEqual((parser.held, parser.held_out), (0, 2))
 
+    def test_whitespace_after_reasoning_doesnt_outlast_a_call(self):
+        # It led up to the call: not held through it, nor put before later content
+        for chunks in (
+            ["<think>a</think>", "\n\n", "<tool_call>", "x", "</tool_call>", "Hello"],
+            ["<think>a</think>\n\n<tool_call>x</tool_call>Hello"],
+        ):
+            with self.subTest(chunks=chunks):
+                parser = qwen_parser()
+                out = {"content": "", "tool": "", "reasoning": ""}
+                for chunk in chunks:
+                    for channel, text in parser.feed(chunk):
+                        out[channel] += text
+                    if "<tool_call>" in chunk and "</tool_call>" not in chunk:
+                        self.assertEqual(parser.held, 0)
+                self.assertEqual(out["content"], "Hello")
+                self.assertEqual(out["tool"], "<tool_call>x</tool_call>")
+
     def test_channel_parser_holds_a_token_prefix(self):
         parser = HarmonyStreamParser(initial_channel=CONTENT)
 

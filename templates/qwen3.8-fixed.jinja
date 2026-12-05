@@ -76,7 +76,7 @@
     {%- set state.thinking = false %}
 {%- endif %}
 {%- if state.thinking %}
-    {%- set _effort_raw = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none) else (default_reasoning_effort if default_reasoning_effort is defined else 'xhigh') %}
+    {%- set _effort_raw = reasoning_effort if (reasoning_effort is defined and reasoning_effort is not none) else (default_reasoning_effort if (default_reasoning_effort is defined and default_reasoning_effort is not none) else 'xhigh') %}
     {%- set _effort = _effort_raw | string | lower %}
     {#- FIX-4: upstream raises on any value outside xhigh/medium/low, so the standard
         OpenAI effort names clients actually send ("high", "minimal", "none") fail the
@@ -168,9 +168,10 @@
     {#- FIX-6: upstream raises 'No user query found in messages.' here, which kills any
         agent loop resuming from tool output. The guard is also gratuitous: this index
         is only read when preserve_thinking is explicitly false, so with the default the
-        request is rejected over a value the template never uses. Fall back to 0, which
-        preserves every historical think block -- the same result the default produces. #}
-    {%- set ns.last_query_index = 0 %}
+        request is rejected over a value the template never uses. Fall back to -1, which
+        preserves every historical think block -- the same result the default produces
+        (0 would still drop the first message's, as the test below is index0 > it). #}
+    {%- set ns.last_query_index = -1 %}
 {%- endif %}
 {%- set walk = namespace(prev_role='') %}
 {%- for message in body %}
@@ -193,11 +194,16 @@
             was never trained on. Extract the inline block instead. Anchored at the
             start of the content (or at a line-initial closing tag, which is what a
             client echoes back when the opening <think> came from the prompt prefix)
-            so prose that merely mentions the tags is left alone. #}
+            so prose that merely mentions the tags is left alone. The line-initial case
+            needs reasoning_content to be absent and no <think> before the closing tag:
+            otherwise the content quotes the tags (a code block, an example) and cutting
+            at the tag would delete or misfile the text before it. #}
         {%- set close = '' %}
         {%- if think.content.startswith('<think>') and '</think>' in think.content %}
             {%- set close = '</think>' %}
-        {%- elif think.content.startswith('</think>') or '\n</think>' in think.content %}
+        {%- elif think.content.startswith('</think>') %}
+            {%- set close = '</think>' %}
+        {%- elif not think.reasoning and '\n</think>' in think.content and '<think>' not in think.content.split('</think>')[0] %}
             {%- set close = '</think>' %}
         {%- endif %}
         {%- if close %}
@@ -231,7 +237,7 @@
                 {%- else %}
                     {{- '\n<tool_call>\n<function=' + tool_call.name + '>\n' }}
                 {%- endif %}
-                {%- if tool_call.arguments is defined and tool_call.arguments != '' %}
+                {%- if tool_call.arguments is defined and tool_call.arguments is not none and tool_call.arguments != '' %}
                     {#- FIX-8: upstream calls |items on arguments unconditionally, so the
                         OpenAI wire format (arguments as a JSON *string*) dies with an
                         opaque 'Can only get item pairs from a mapping'. Jinja cannot

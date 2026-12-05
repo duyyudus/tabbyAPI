@@ -621,6 +621,19 @@ class HeldTextLogprobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(streamed, [("a", ["a"]), ("b", []), ("c", ["c"])])
         self.assertEqual(tokens, ["a", "c"])
 
+    async def test_whitespace_before_a_call_takes_no_content_logprob_along(self):
+        # The newline held after the reasoning led up to the call: the content
+        # after the call has its own text and logprobs, not the call's tokens
+        call_tokens = [QS, "<function=f>", "\n<parameter=a>\nx\n</parameter>\n</function>\n"]
+        call_tokens += [QE[:-1], QE[-1]]
+        assert "".join(call_tokens) == QWEN_CALL
+        chunks = [lp_chunk(RS + "hm", RS, "hm"), lp_chunk(RE, RE), lp_chunk("\n\n", "\n\n")]
+        chunks += [lp_chunk(t, t) for t in call_tokens]
+        chunks += [lp_chunk("Hello", "Hello")]
+        streamed, tokens = await content_logprobs(make_mc(chunks))
+        self.assertEqual(streamed, [("Hello", ["Hello"])])
+        self.assertEqual(tokens, ["Hello"])
+
     async def test_held_text_released_by_the_finish_keeps_its_logprob(self):
         mc = make_mc([lp_chunk("ok <", "ok", " <")])
         streamed, tokens = await content_logprobs(mc)
