@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 
 import anyio
 from time import time
@@ -12,14 +13,17 @@ from endpoints.OAI.types.responses import (
     CustomCall,
     CustomTool,
     FunctionCall,
+    GeneratedText,
     InputTokenDetails,
+    LOGPROBS_INCLUDE,
     OutputMessage,
     OutputReasoning,
-    OutputText,
     ReasoningText,
     ResponseEvent,
     ResponseObject,
     ResponseUsage,
+    TokenLogprob,
+    TopLogprob,
 )
 from endpoints.OAI.utils.chat_completion import iter_generation_events, _resolve_start_in_reasoning
 from endpoints.OAI.utils.responses_input import InvalidModelOutput, schema_validator
@@ -28,6 +32,38 @@ from endpoints.OAI.utils.tools import parse_tool_run
 
 
 CANCELLED = "Generation was cancelled before it finished"
+
+
+def _wire_logprob(token, logprob, raw_bytes=None):
+    """A token and its logprob as the Responses API gives them, with the token's bytes."""
+
+    token = token or ""
+    # A token the sampler was made to pick (forced, or filtered by a grammar) can
+    # have no probability at all; JSON has no -Infinity
+    logprob = logprob if math.isfinite(logprob) else -1000.0
+    # The backend gives a token's own bytes: its text is U+FFFD where it holds
+    # part of a character
+    token_bytes = list(token.encode("utf-8")) if raw_bytes is None else list(raw_bytes)
+    return {"token": token, "logprob": logprob, "bytes": token_bytes}
+
+
+def token_logprob(entry, alternatives: int) -> TokenLogprob:
+    """
+    A backend token logprob, which comes in chat completion form, as a Responses
+    one with at most alternatives top logprobs (a forced preset can ask for more).
+    """
+
+    return TokenLogprob(
+        **_wire_logprob(entry.token, entry.logprob, entry.bytes),
+        top_logprobs=[
+            TopLogprob(**_wire_logprob(top.token, top.logprob, top.bytes))
+            for top in (entry.top_logprobs or [])[:alternatives]
+        ],
+    )
+
+
+def _dump_logprobs(logprobs):
+    return [entry.model_dump(mode="json") for entry in logprobs]
 
 
 class ResponsesAccumulator:
@@ -53,10 +89,18 @@ class ResponsesAccumulator:
             ),
         )
         self.tools = tools
+        # Logprobs go out only when asked for: a sampler preset can have the
+        # backend produce them all the same
+        self.want_logprobs = LOGPROBS_INCLUDE in data.include
+        self.alternatives = data.top_logprobs or 0
         self.sequence = 0
         self.message = None
         self.reasoning = None
+        # Output held behind a call until the finish, as [channel, text, logprobs]
         self.segments = []
+        # Content token logprobs not yet matched with text: they go with the
+        # next content text
+        self.logprobs = []
         self.last_channel = None
         self.deferred = False
         self.tool_format = None
@@ -77,7 +121,7 @@ class ResponsesAccumulator:
             self.event("response.in_progress", response=self.snapshot()),
         ]
 
-    def text(self, text):
+    def text(self, text, logprobs=()):
         events = []
         if self.message is None:
             self.message = OutputMessage()
@@ -88,7 +132,7 @@ class ResponsesAccumulator:
                     "response.output_item.added", output_index=index, item=self.message.model_dump()
                 )
             )
-            self.message.content.append(OutputText())
+            self.message.content.append(GeneratedText())
             events.append(
                 self.event(
                     "response.content_part.added",
@@ -98,7 +142,9 @@ class ResponsesAccumulator:
                     part=self.message.content[0].model_dump(),
                 )
             )
-        self.message.content[0].text += text
+        part = self.message.content[0]
+        part.text += text
+        part.logprobs += logprobs
         events.append(
             self.event(
                 "response.output_text.delta",
@@ -106,7 +152,7 @@ class ResponsesAccumulator:
                 item_id=self.message.id,
                 content_index=0,
                 delta=text,
-                logprobs=[],
+                logprobs=_dump_logprobs(logprobs),
             )
         )
         return events
@@ -124,7 +170,10 @@ class ResponsesAccumulator:
         }
         return [
             self.event(
-                "response.output_text.done", **common, text=message.content[0].text, logprobs=[]
+                "response.output_text.done",
+                **common,
+                text=message.content[0].text,
+                logprobs=_dump_logprobs(message.content[0].logprobs),
             ),
             self.event(
                 "response.content_part.done", **common, part=message.content[0].model_dump()
@@ -180,8 +229,13 @@ class ResponsesAccumulator:
 
     def consume(self, packet):
         self.tool_format = packet["tool_format"]
+        # A list for each event: the logprobs of its content text
+        # (iter_generation_events holds back those of text the parser holds)
+        spans = packet.get("logprobs") or []
         events = []
-        for channel, text in packet["events"]:
+        for index, (channel, text) in enumerate(packet["events"]):
+            if self.want_logprobs and index < len(spans) and spans[index]:
+                self.logprobs += [token_logprob(e, self.alternatives) for e in spans[index]]
             if not text:
                 continue
             if channel != CONTENT and self.last_channel == CONTENT and not self.deferred:
@@ -190,13 +244,17 @@ class ResponsesAccumulator:
                 events += self.close_reasoning()
             if channel == TOOL:
                 self.deferred = True
+            logprobs = []
+            if channel == CONTENT:
+                logprobs, self.logprobs = self.logprobs, []
             if self.deferred:
                 if self.segments and self.segments[-1][0] == channel:
                     self.segments[-1][1] += text
+                    self.segments[-1][2] += logprobs
                 else:
-                    self.segments.append([channel, text])
+                    self.segments.append([channel, text, logprobs])
             elif channel == CONTENT:
-                events += self.text(text)
+                events += self.text(text, logprobs)
             elif channel == REASONING:
                 events += self.think(text)
             self.last_channel = channel
@@ -242,15 +300,15 @@ class ResponsesAccumulator:
 
     def replay(self, parsed_segments, status):
         """
-        Output the held segments, as (channel, text, calls to make), closing
-        the items they end with status.
+        Output the held segments, as (channel, text, calls to make, logprobs),
+        closing the items they end with status.
         """
 
         events = []
-        for channel, text, calls in parsed_segments:
+        for channel, text, calls, logprobs in parsed_segments:
             if channel == CONTENT:
                 events += self.close_reasoning(status)
-                events += self.text(text)
+                events += self.text(text, logprobs)
             elif channel == REASONING:
                 events += self.close_text(status)
                 events += self.think(text)
@@ -269,7 +327,7 @@ class ResponsesAccumulator:
         before it fails.
         """
 
-        return self.replay([(c, t, None) for c, t in self.segments], "incomplete")
+        return self.replay([(c, t, None, lp) for c, t, lp in self.segments], "incomplete")
 
     def record_usage(self, generation):
         """Take the token counts from the backend's finish chunk."""
@@ -298,7 +356,7 @@ class ResponsesAccumulator:
         # Never release a possibly truncated executable call on a token-limit stop.
         parsed_segments = []
         if not limited:
-            for channel, text in self.segments:
+            for channel, text, logprobs in self.segments:
                 parsed = None
                 if channel == TOOL:
                     try:
@@ -307,11 +365,11 @@ class ResponsesAccumulator:
                         raise InvalidModelOutput(
                             "The model produced an unparseable tool call"
                         ) from exc
-                parsed_segments.append((channel, text, parsed))
+                parsed_segments.append((channel, text, parsed, logprobs))
             # The calls that go out (chosen_calls); a call left out is never run, so
             # only the others are validated
             calls = self.tools.chosen_calls(
-                [call for _, _, parsed in parsed_segments for call in parsed or []]
+                [call for _, _, parsed, _ in parsed_segments for call in parsed or []]
             )
             self.tools.validate_calls(calls)
             parsed_segments = [
@@ -319,8 +377,9 @@ class ResponsesAccumulator:
                     channel,
                     text,
                     None if parsed is None else [c for c in parsed if any(c is k for k in calls)],
+                    logprobs,
                 )
-                for channel, text, parsed in parsed_segments
+                for channel, text, parsed, logprobs in parsed_segments
             ]
             fmt = self.response.text.format
             if fmt.type != "text":
@@ -340,7 +399,7 @@ class ResponsesAccumulator:
                         "Generated text does not satisfy the requested JSON format"
                     ) from exc
         else:
-            parsed_segments = [(c, t, None) for c, t in self.segments]
+            parsed_segments = [(c, t, None, lp) for c, t, lp in self.segments]
         events += self.replay(parsed_segments, "incomplete" if limited else "completed")
         events += self.close_text("incomplete" if limited else "completed")
         events += self.close_reasoning("incomplete" if limited else "completed")

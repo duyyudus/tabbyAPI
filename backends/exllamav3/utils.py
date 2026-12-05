@@ -1,4 +1,5 @@
 import os
+import re
 import platform
 from typing import Optional
 
@@ -60,3 +61,47 @@ def cap_host_torch_threads() -> Optional[int]:
         f"CPU MoE offload: torch threads in the server process capped at {cap} (was {previous})."
     )
     return previous
+
+
+def _byte_level_decoder() -> dict:
+    """GPT-2's byte-level BPE alphabet: each vocabulary character to the byte it stands for."""
+
+    printable = [
+        *range(ord("!"), ord("~") + 1),
+        *range(ord("¡"), ord("¬") + 1),
+        *range(ord("®"), ord("ÿ") + 1),
+    ]
+    chars = printable[:]
+    shifted = 0
+    for byte in range(256):
+        if byte not in printable:
+            printable.append(byte)
+            chars.append(256 + shifted)
+            shifted += 1
+    return {chr(char): byte for byte, char in zip(printable, chars, strict=True)}
+
+
+_BYTE_LEVEL = _byte_level_decoder()
+_BYTE_FALLBACK = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+
+
+def token_bytes(raw_piece: Optional[str], text: str) -> bytes:
+    """
+    A token's bytes, from its vocabulary entry (raw_piece) and its decoded text. The
+    text alone can't give them when the token holds part of a character, which
+    decodes to U+FFFD. The entry is read as byte-level BPE, a byte fallback token or
+    a SentencePiece piece, whichever decodes back to the text; else the text's bytes.
+    """
+
+    candidates = []
+    if raw_piece:
+        if all(char in _BYTE_LEVEL for char in raw_piece):
+            candidates.append(bytes(_BYTE_LEVEL[char] for char in raw_piece))
+        fallback = _BYTE_FALLBACK.fullmatch(raw_piece)
+        if fallback:
+            candidates.append(bytes([int(fallback[1], 16)]))
+        candidates.append(raw_piece.replace("▁", " ").encode("utf-8"))
+    for candidate in candidates:
+        if candidate.decode("utf-8", errors="replace") == text:
+            return candidate
+    return text.encode("utf-8")

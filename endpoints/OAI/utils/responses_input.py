@@ -16,6 +16,7 @@ from endpoints.OAI.types.responses import (
     AllowedTools,
     FunctionTool,
     InputMessage,
+    LOGPROBS_INCLUDE,
     NamedToolChoice,
     NamespaceTool,
     ReasoningItem,
@@ -543,6 +544,11 @@ def adapt_request(data, vision=False):
     }
     if data.max_output_tokens is not None:
         params["max_tokens"] = data.max_output_tokens
+    # Logprobs are produced only when the include asks for them, whatever a
+    # sampler preset's default
+    wanted = LOGPROBS_INCLUDE in data.include
+    params["logprobs"] = 1 if wanted else 0
+    params["top_logprobs"] = (data.top_logprobs or 0) if wanted else 0
     # Always parse tool tags, including when none are allowed, to detect violations.
     chat = ChatCompletionRequest(
         messages=messages,

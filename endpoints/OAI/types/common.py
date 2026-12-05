@@ -113,16 +113,10 @@ class CommonCompletionRequest(BaseSamplerRequest):
         ),
     )
 
-    # Extra OAI request stuff
-    best_of: Optional[int] = Field(
-        description="Not parsed. Only used for OAI compliance.", default=None
-    )
-    echo: Optional[bool] = Field(
-        description="Not parsed. Only used for OAI compliance.", default=False
-    )
-    suffix: Optional[str] = Field(
-        description="Not parsed. Only used for OAI compliance.", default=None
-    )
     user: Optional[str] = Field(
-        description="Not parsed. Only used for OAI compliance.", default=None
+        description=(
+            "An end-user identifier, accepted and ignored: it can't change what the "
+            "model generates."
+        ),
+        default=None,
     )

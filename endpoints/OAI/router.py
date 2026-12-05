@@ -52,6 +52,7 @@ from endpoints.OAI.utils.completion import (
     stream_generate_completion,
 )
 from endpoints.OAI.utils.embeddings import get_embeddings
+from endpoints.OAI.utils.fim import fill_in_middle_prompts
 from endpoints.OAI.responses_router import router as responses_router
 from endpoints.Anthropic.router import router as messages_router
 from endpoints.OAI.utils.decisions import (
@@ -111,6 +112,8 @@ async def completion_request(request: Request, data: CompletionRequest) -> Compl
 
     # Prepare raw prompt (will be str or list[str])
     prompt = data.prompt
+    if data.suffix is not None:
+        prompt = fill_in_middle_prompts(model.container, prompt, data.suffix, data)
 
     # A schema the server forces wins over the request's response_format
     if data.param_source("json_schema") != "forced":

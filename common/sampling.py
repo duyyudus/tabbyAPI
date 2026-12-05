@@ -36,6 +36,9 @@ UNSUPPORTED_PARAMS = {
     "temp_exponent": 1.0,
 }
 
+# Seeds are taken modulo this (see BaseSamplerRequest.job_seed)
+SEED_SPACE = 1 << 64
+
 # Settings that can differ between a response's reasoning block and its
 # content. Given as a nested set of sampler settings under this key, in a
 # request (plain values) or in a sampling config / override preset (override
@@ -119,6 +122,19 @@ class BaseSamplerRequest(BaseModel):
 
     token_healing: Optional[bool] = Field(
         default_factory=lambda: get_default_sampler_value("token_healing", False)
+    )
+
+    seed: Optional[int] = Field(
+        default_factory=lambda: get_default_sampler_value("seed"),
+        validation_alias=AliasChoices("seed", "sampler_seed"),
+        description=(
+            "Seed for random sampling, so that a request sent again gives the same "
+            "output. Best effort: other requests batched alongside, dynamic drafting "
+            "and a different model load can still change it. Each of n choices gets "
+            "seed + its index. -1, as in llama.cpp, means a random seed. "
+            "Aliases: sampler_seed"
+        ),
+        examples=[42],
     )
 
     temperature: Optional[float] = Field(
@@ -393,6 +409,17 @@ class BaseSamplerRequest(BaseModel):
     # For a reasoning-phase copy: where each overridden value came from
     _reasoning_sources: dict = PrivateAttr(default_factory=dict)
 
+    # For one of n choices: the seed it samples with (see job_seed)
+    _choice_seed: Optional[int] = PrivateAttr(default=None)
+
+    # The fields the request itself set: applying a forced override sets one too
+    _sent: frozenset = PrivateAttr(default=frozenset())
+
+    def sent(self, name: str) -> bool:
+        """Whether the request itself set name, rather than a sampler override."""
+
+        return name in self._sent
+
     # The effective overrides this request's defaults and forced values were
     # resolved under (see overrides_changed)
     _overrides_seen: Optional[dict] = PrivateAttr(default=None)
@@ -426,6 +453,32 @@ class BaseSamplerRequest(BaseModel):
         result = BaseSamplerRequest.model_validate(merged, context={"reasoning_phase": True})
         result._reasoning_sources = sources
         return result
+
+    def job_seed(self) -> Optional[int]:
+        """
+        The seed to sample with, or None for a random one: -1 means random. A
+        choice's own seed is read past that, so a seed derived for it can be -1.
+        Seeds are taken modulo 2**64: Python's random.Random, which the engine
+        seeds, gives -2 and 2 the same stream, which n choices from seed -2
+        would meet.
+        """
+
+        if self._choice_seed is not None:
+            return self._choice_seed
+        return None if self.seed is None or self.seed == -1 else self.seed % SEED_SPACE
+
+    def for_choice(self, index: int) -> "BaseSamplerRequest":
+        """
+        A copy of these settings for choice index. With a seed, the choice
+        samples with seed + index, so n choices aren't n copies of one sample,
+        and the same request sent again gives the same choices.
+        """
+
+        params = self.model_copy(deep=True)
+        seed = self.job_seed()
+        if seed is not None:
+            params._choice_seed = (seed + index) % SEED_SPACE
+        return params
 
     def reasoning_settings(self) -> list:
         """(name, value, source) for each setting a reasoning-phase copy overrides."""
@@ -559,6 +612,7 @@ class BaseSamplerRequest(BaseModel):
         # Maybe make a function to assign values to the
         # model if they do not exist post creation
         if not reasoning_copy:
+            self._sent = frozenset(self.model_fields_set)
             apply_forced_sampler_overrides(self)
             self._overrides_seen = deepcopy(overrides_container.effective())
 

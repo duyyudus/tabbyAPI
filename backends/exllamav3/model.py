@@ -36,7 +36,11 @@ from backends.exllamav3.sampler import (
     SS_HealedCandidates,
     SS_OnlyPath,
 )
-from backends.exllamav3.utils import cap_host_torch_threads, exllama_supports_nccl
+from backends.exllamav3.utils import (
+    cap_host_torch_threads,
+    exllama_supports_nccl,
+    token_bytes,
+)
 from backends.exllamav3.vision import clear_image_embedding_cache, image_embedding_cache
 from common.concurrency import iterate_in_threadpool
 from common.gen_logging import (
@@ -2163,12 +2167,18 @@ class ExllamaV3Container:
         job.constrain_output_now(ids)
         return True
 
-    def handle_logprobs(self, result: dict, generation: dict):
-        """
-        Translate EXL3 logprobs to OAI format
+    def logprob_bytes(self, token_id: int, text: str) -> List[int]:
+        """A token's bytes (see utils.token_bytes), cached for the loaded tokenizer."""
 
-        # TODO: Maybe handle token bytes
-        """
+        cache = self.__dict__.setdefault("_token_bytes", {})
+        found = cache.get(token_id)
+        if found is None:
+            raw_piece = self.tokenizer.tokenizer.id_to_token(token_id)
+            found = cache[token_id] = list(token_bytes(raw_piece, text))
+        return found
+
+    def handle_logprobs(self, result: dict, generation: dict):
+        """Translate EXL3 logprobs to OAI format"""
 
         # Get ids and probs: [1, num]
         token_probs = result.get("token_probs")
@@ -2193,7 +2203,12 @@ class ExllamaV3Container:
             _token_id = token_ids[0, i].item()
             _token_str = vocab[_token_id]
             _logprob = token_logprobs[0, i].item()
-            c = ChatCompletionLogprob(token=_token_str, token_id=_token_id, logprob=_logprob)
+            c = ChatCompletionLogprob(
+                token=_token_str,
+                token_id=_token_id,
+                logprob=_logprob,
+                bytes=self.logprob_bytes(_token_id, _token_str),
+            )
 
             # Top-K choices for token position
             if top_logprobs is not None:
@@ -2201,7 +2216,10 @@ class ExllamaV3Container:
                 _top_logprobs = top_logprobs[0, i].tolist()
                 c.top_logprobs = [
                     ChatCompletionLogprobLeaf(
-                        token=vocab[t], token_id=t, logprob=-1000.0 if p == float("-inf") else p
+                        token=vocab[t],
+                        token_id=t,
+                        logprob=-1000.0 if p == float("-inf") else p,
+                        bytes=self.logprob_bytes(t, vocab[t]),
                     )
                     for t, p in zip_longest(_top_tokens, _top_logprobs)
                 ]
@@ -2597,6 +2615,8 @@ class ExllamaV3Container:
             settings.append(("grammar_string", True))
         if params.token_healing:
             settings.append(("token_healing", True))
+        if params.job_seed() is not None:
+            settings.append(("seed", params.job_seed()))
         if params.logprobs or params.top_logprobs:
             settings.append(("logprobs", max(params.logprobs or 0, params.top_logprobs or 0)))
         if params.param_source("loop_detect") != "default":
@@ -2632,6 +2652,7 @@ class ExllamaV3Container:
                 ),
                 decode_special_tokens=True,
                 stop_conditions=stop_conditions,
+                seed=params.job_seed(),
                 banned_strings=reasoning_banned if in_reasoning else content_banned,
                 embeddings=mm_embeddings_content,
                 return_top_tokens=params.top_logprobs,

@@ -14,6 +14,7 @@ The backend container is mocked, as in the other chat completion tests.
 """
 
 import asyncio
+import random
 import json
 import pathlib
 import unittest
@@ -625,6 +626,145 @@ class HeldTextLogprobTests(unittest.IsolatedAsyncioTestCase):
         streamed, tokens = await content_logprobs(mc)
         self.assertEqual(streamed, [("ok ", ["ok"]), ("<", [" <"])])
         self.assertEqual(tokens, ["ok", " <"])
+
+
+class TagChunkLogprobTests(unittest.IsolatedAsyncioTestCase):
+    """
+    A chunk can hold several tokens (drafting accepts them together): the end of
+    the reasoning and the first words of the answer often come in one. The
+    content after the tag keeps its tokens' logprobs; a short answer would
+    otherwise have none.
+    """
+
+    async def test_answer_after_the_end_of_reasoning(self):
+        mc = make_mc(
+            [
+                lp_chunk(RS + "hmm", RS, "hmm"),
+                lp_chunk(RE + "\nMercury", RE, "\n", "Mer", "cury"),
+                lp_chunk(", Venus", ",", " Venus"),
+            ]
+        )
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(
+            streamed, [("\nMercury", ["\n", "Mer", "cury"]), (", Venus", [",", " Venus"])]
+        )
+        self.assertEqual(tokens, ["\n", "Mer", "cury", ",", " Venus"])
+
+    async def test_one_word_answer_in_the_last_chunk(self):
+        mc = make_mc([lp_chunk(RS + "hmm" + RE + "Yes", RS, "hmm", RE, "Yes")])
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("Yes", ["Yes"])])
+        self.assertEqual(tokens, ["Yes"])
+
+    async def test_held_text_after_the_tag_waits_for_its_release(self):
+        mc = make_mc([lp_chunk(RE + "ok <", RE, "ok", " <"), lp_chunk("b>", "b>")])
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("ok ", ["ok"]), ("<b>", [" <", "b>"])])
+        self.assertEqual(tokens, ["ok", " <", "b>"])
+
+    async def test_content_on_both_sides_of_a_tag(self):
+        # Each text keeps its own tokens' logprobs
+        mc = make_mc([lp_chunk("A" + RS + "think" + RE + "B", "A", RS, "think", RE, "B")])
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("A", ["A"]), ("B", ["B"])])
+        self.assertEqual(tokens, ["A", "B"])
+
+    async def test_content_on_both_sides_of_a_call(self):
+        mc = make_mc(
+            [lp_chunk("Sure." + HERMES_CALL + "Done", "Sure", ".", HERMES_CALL, "Done")],
+            tool_format="hermes",
+        )
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("Sure.", ["Sure", "."]), ("Done", ["Done"])])
+        self.assertEqual(tokens, ["Sure", ".", "Done"])
+
+    async def test_content_between_two_tags(self):
+        chunk = lp_chunk(RS + "a" + RE + "mid" + RS + "b", RS, "a", RE, "mid", RS, "b")
+        # The last chunk comes without logprobs: its text has none to go with
+        mc = make_mc([chunk, RE + "end"])
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("mid", ["mid"]), ("end", [])])
+        self.assertEqual(tokens, ["mid"])
+
+    async def test_logprobs_dont_depend_on_the_chunking(self):
+        tokens = [RS, "x", RE, "A", RS, "y", RE, "B", ",", " C"]
+        text = "".join(tokens)
+        whole = make_mc([lp_chunk(text, *tokens)])
+        single = make_mc([lp_chunk(t, t) for t in tokens])
+        pairs = make_mc([lp_chunk(a + b, a, b) for a, b in zip(tokens[::2], tokens[1::2])])
+        expected = ["A", "B", ",", " C"]
+        for mc in (whole, single, pairs):
+            streamed, all_tokens = await content_logprobs(mc)
+            self.assertEqual(all_tokens, expected)
+            self.assertEqual("".join(text for text, _ in streamed), "AB, C")
+            self.assertEqual([t for _, ts in streamed for t in ts], expected)
+
+    async def test_random_chunkings_agree(self):
+        # A tag split across tokens, the newline held after the reasoning, a
+        # held "<" that turns out to be text, and a tag that is one token
+        tokens = [RS, "x", RE[:2], RE[2:-1], RE[-1] + "\n", "A", " <", "b>"]
+        tokens += [RS, "y", RE, "\n", "Z"]
+        rng = random.Random(0)
+        results = set()
+        for trial in range(30):
+            cuts = sorted(rng.sample(range(1, len(tokens)), rng.randint(0, len(tokens) - 1)))
+            groups = [tokens[a:b] for a, b in zip([0, *cuts], [*cuts, len(tokens)])]
+            streamed, all_tokens = await content_logprobs(
+                make_mc([lp_chunk("".join(g), *g) for g in groups])
+            )
+            results.add(("".join(text for text, _ in streamed), tuple(all_tokens)))
+        self.assertEqual(results, {("\nA <b>\nZ", ("A", " <", "b>", "\n", "Z"))})
+
+    async def test_json_after_a_split_tag_keeps_its_logprobs(self):
+        # The token ending the tag holds the newline the strip removes: it goes,
+        # and the JSON keeps its own
+        pieces = [RS, "hmm", RE[:2], RE[2:-1], RE[-1] + "\n", "{}"]
+        data = {"tools": None, "json_schema": {"type": "object"}}
+        for chunks in ([lp_chunk("".join(pieces), *pieces)], [lp_chunk(p, p) for p in pieces]):
+            mc = make_mc(chunks)
+            response = await complete(mc, make_request(**data))
+            self.assertEqual(response.choices[0].message.content, "{}")
+            self.assertEqual([t.token for t in response.choices[0].logprobs.content], ["{}"])
+
+    async def test_stripped_json_lead_takes_its_logprobs_along(self):
+        # The client gets the JSON alone, and its logprobs alone: a token cut by
+        # the strip stands for neither part
+        for chunks, expected in (
+            ([lp_chunk("   ", "   "), lp_chunk("{}", "{}")], ["{}"]),
+            ([lp_chunk(" {}", " {", "}")], ["}"]),
+        ):
+            mc = make_mc(chunks)
+            data = {"tools": None, "json_schema": {"type": "object"}}
+            stream = await stream_chunks(mc, make_request(stream=True, **data))
+            frames = [c["choices"][0] for c in stream if c != "[DONE]"]
+            content = [f for f in frames if f["delta"].get("content")]
+            self.assertEqual("".join(f["delta"]["content"] for f in content), "{}")
+            self.assertEqual(
+                [t["token"] for f in content for t in (f.get("logprobs") or {}).get("content", [])],
+                expected,
+            )
+            response = await complete(mc, make_request(**data))
+            self.assertEqual([t.token for t in response.choices[0].logprobs.content], expected)
+
+    async def test_token_ending_a_split_tag_stays_out_when_released(self):
+        # ">" + "\n" ends the tag, and the parser holds the newline after the
+        # reasoning until the answer comes: the token goes out with no text
+        pieces = [RS, "hmm", RE[:2], RE[2:-1], RE[-1] + "\n", "Answer"]
+        for chunks in (
+            [lp_chunk("".join(pieces), *pieces)],
+            [lp_chunk(piece, piece) for piece in pieces],
+        ):
+            streamed, tokens = await content_logprobs(make_mc(chunks))
+            self.assertEqual("".join(text for text, _ in streamed), "\nAnswer")
+            self.assertEqual(tokens, ["Answer"])
+
+    async def test_token_across_the_tag_is_left_out(self):
+        # Its text isn't all content, so it can't stand for any of it, and the
+        # tokens before it aren't matched either
+        mc = make_mc([lp_chunk(RS + "hm" + RE + "Yes", RS, "hm" + RE[:3], RE[3:] + "Ye", "s")])
+        streamed, tokens = await content_logprobs(mc)
+        self.assertEqual(streamed, [("Yes", ["s"])])
+        self.assertEqual(tokens, ["s"])
 
 
 if __name__ == "__main__":

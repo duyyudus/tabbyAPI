@@ -131,7 +131,7 @@ class TagStreamParser:
                 self._pending = self._pending[emit_len:]
                 break
 
-        return _merge_events(events)
+        return merge_events(events)
 
     def finish(self) -> List[Tuple[str, str]]:
         """Flush held text at the end of generation. Held whitespace is dropped."""
@@ -139,7 +139,7 @@ class TagStreamParser:
         events = []
         self._route(self._pending, events)
         self._pending = ""
-        return _merge_events(events)
+        return merge_events(events)
 
     def _partial_tag_len(self) -> int:
         """Length of the longest pending suffix that could still become a tag."""
@@ -312,7 +312,7 @@ class ChannelStreamParser:
                 self._pending = self._pending[emit_len:]
                 break
 
-        return _merge_events(events)
+        return merge_events(events)
 
     def finish(self) -> List[Tuple[str, str]]:
         """
@@ -328,7 +328,7 @@ class ChannelStreamParser:
             events.append((TOOL, self._TOOL_END))
             self._state = self._HEADER
             self._header = ""
-        return _merge_events(events)
+        return merge_events(events)
 
     def _partial_token_len(self) -> int:
         """Length of the longest pending suffix that could still become a token."""
@@ -452,7 +452,7 @@ def _held_out(events: List[Tuple[str, str]], held: int) -> int:
     return 0
 
 
-def _merge_events(events: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+def merge_events(events: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     """Merge consecutive events on the same channel."""
 
     merged = []

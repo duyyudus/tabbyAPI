@@ -1,6 +1,7 @@
 """Chat completion utilities for OAI server."""
 
 import asyncio
+import codecs
 import json
 import pathlib
 from asyncio import CancelledError
@@ -1046,16 +1047,14 @@ class _ChoiceOutput:
 
     def feed(self, events: list, logprobs: Optional[list] = None):
         """
-        Route a chunk's (channel, text) events. logprobs are those of the
-        content tokens whose text the chunk outputs (iter_generation_events
-        holds back those of text the parser holds): they go with its first
-        content text.
+        Route a chunk's (channel, text) events. logprobs has a list for each
+        event, the logprobs of its content text (iter_generation_events holds
+        back those of text the parser holds): they go with that text.
         """
 
-        if logprobs:
-            self.logprobs += logprobs
-
-        for channel, text in events:
+        for index, (channel, text) in enumerate(events):
+            if logprobs and logprobs[index]:
+                self.logprobs += logprobs[index]
             if channel == TOOL:
                 self.tool_text += text
                 self.run += text
@@ -1415,21 +1414,6 @@ async def iter_generation_events(
     # reasoning (the grammar allows it); the client gets the JSON alone
     strip_content_lead = bool(params.json_schema)
 
-    def strip_lead(events):
-        nonlocal strip_content_lead
-        if not strip_content_lead:
-            return events
-        stripped = []
-        for channel, sub in events:
-            # An empty event is a phase marker, kept as it is
-            if channel == CONTENT and strip_content_lead and sub:
-                sub = sub.lstrip()
-                strip_content_lead = not sub
-                if not sub:
-                    continue
-            stripped.append((channel, sub))
-        return stripped
-
     # With tool_choice "none" no call may come out. The tag parser is then
     # given no tool tags, so a call the model writes stays text; a channel
     # format's tool messages are turned back into text here, on the text
@@ -1437,43 +1421,200 @@ async def iter_generation_events(
     tools_off = params.tool_choice == "none" and isinstance(parser, ChannelStreamParser)
     text_channel = REASONING if start_in_reasoning_mode else CONTENT
 
+    # Logprobs follow the parser one token at a time, so that each goes with
+    # the content text it makes up, however the backend chunks the output. A
+    # unit is (logprobs, text): a token and its text, a token that holds part of
+    # a character joined with the one that completes it. Fed, it becomes
+    # [logprobs, text, clean, rest]: clean if no tag took part of its text, rest
+    # the length of its text not yet output. An event is (channel, text, spans),
+    # the spans (logprobs, length, clean) making up its text exactly, so text
+    # dropped from it (a JSON answer's lead) takes its own tokens along. Only
+    # clean spans of content text give their logprobs
+
+    # Units whose text the parser holds back (the possible start of a tag, or
+    # whitespace after the reasoning): they wait for the feed that outputs it
+    held_units = []
+
+    def entry_bytes(entry) -> bytes:
+        return bytes(entry.bytes) if entry.bytes is not None else (entry.token or "").encode()
+
+    def keep_text(units, length, from_end):
+        """The units making up length characters from one end of their text; a
+        token cut in two stands for neither part."""
+        ordered = list(reversed(units)) if from_end else units
+        kept, used = [], 0
+        for entries, piece in ordered:
+            if used + len(piece) <= length:
+                kept.append((entries, piece))
+                used += len(piece)
+                continue
+            if used < length:
+                part = piece[len(piece) - (length - used) :] if from_end else piece[: length - used]
+                kept.append(([], part))
+            break
+        return list(reversed(kept)) if from_end else kept
+
+    def chunk_units(text, entries):
+        """
+        The chunk's text split at its tokens, as units. When the tokens make up
+        more than the text, as with a stop string or token healing, only those
+        of the text count; otherwise the text goes out as one unit without
+        logprobs.
+        """
+        if not entries:
+            return [([], text)] if text else []
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        units, group = [], []
+        for entry in entries:
+            group.append(entry)
+            piece = decoder.decode(entry_bytes(entry))
+            if piece:
+                units.append((group, piece))
+                group = []
+        rest = decoder.decode(b"", final=True)
+        if group or rest:
+            units.append((group, rest))
+        joined = "".join(piece for _, piece in units)
+        if joined == text:
+            return units
+        if joined.startswith(text):
+            # Ended by a stop string, which isn't output
+            return keep_text(units, len(text), from_end=False)
+        if joined.endswith(text):
+            # Token healing: the first token's text begins in the prompt
+            return keep_text(units, len(text), from_end=True)
+        return [([], text)] if text else []
+
+    def split_held(units):
+        """
+        (the released units, those of the text the parser holds, how much of the
+        first held unit's text came out): the held text is the end of the text
+        fed, the last units' text.
+        """
+        kept, chars = len(units), 0
+        while kept and chars < parser.held:
+            kept -= 1
+            chars += units[kept][3]
+        out = max(chars - parser.held, 0)
+        if out:
+            # Its token goes with the text that completes it, not this
+            units[kept][3] -= out
+        return units[:kept], units[kept:], out
+
+    def lay(events, spans):
+        """events as (channel, text, spans), the spans laid over their text in order."""
+        if sum(length for _, length, _ in spans) != sum(len(sub) for _, sub in events):
+            # Not the text the units make up: none of it gets logprobs
+            spans = [([], sum(len(sub) for _, sub in events), False)]
+        out = []
+        for channel, sub in events:
+            covered, need = [], len(sub)
+            while need and spans:
+                entries, length, clean = spans[0]
+                if length <= need:
+                    covered.append(spans.pop(0))
+                    need -= length
+                else:
+                    covered.append(([], need, False))
+                    spans[0] = ([], length - need, False)
+                    need = 0
+            out.append((channel, sub, covered if channel == CONTENT else []))
+        return out
+
+    def released_spans(released, out):
+        spans = [(u[0], u[3], u[2]) for u in released]
+        return spans + [([], out, False)] if out else spans
+
+    def feed(units):
+        """The events of feeding the units' text to the parser, unit by unit."""
+        nonlocal held_units
+        laid = []
+        for entries, piece in units:
+            old, held_before = held_units, parser.held
+            events = parser.feed(piece)
+            # The tag's text is this token's, all or in part: it stands for none
+            # of the text, even what the parser holds of it to output later
+            unit = [entries, piece, not parser.saw_tag, len(piece)]
+            if not parser.saw_tag:
+                released, held_units, out = split_held([*old, unit])
+                laid += lay(events, released_spans(released, out))
+                continue
+            # The held text comes first: as much as came out before the tag is
+            # its units', the rest went into the tag. The text after it is this
+            # token's, all of it
+            spans, left = [], parser.held_out if held_before else 0
+            for held in old:
+                if left <= 0:
+                    break
+                length = min(held[3], left)
+                spans.append((held[0], length, held[2] and length == held[3]))
+                left -= length
+            _, held_units, _ = split_held([*old, unit])
+            output = sum(len(sub) for _, sub in events)
+            given = sum(length for _, length, _ in spans)
+            laid += lay(events, spans + [([], output - given, False)] if output > given else spans)
+        return laid
+
+    def flush():
+        """The events of the text the parser holds at the end, which comes out."""
+        nonlocal held_units
+        events = parser.finish()
+        # Held whitespace after the reasoning is dropped: it stays held
+        released, held_units, out = split_held(held_units)
+        return lay(events, released_spans(released, out))
+
+    def merge(events):
+        merged = []
+        for channel, sub, units in events:
+            if merged and merged[-1][0] == channel:
+                merged[-1] = (channel, merged[-1][1] + sub, merged[-1][2] + units)
+            else:
+                merged.append((channel, sub, units))
+        return merged
+
     def tools_as_text(events):
         nonlocal text_channel
         if not tools_off:
             return events
         converted = []
-        for channel, sub in events:
+        for channel, sub, units in events:
             if channel == TOOL:
                 channel = text_channel
             else:
                 text_channel = channel
-            converted.append((channel, sub))
+            converted.append((channel, sub, units))
         return converted
 
-    # Content token logprobs whose text the parser holds back (the possible
-    # start of a tag): they wait for the packet that outputs it
-    held_logprobs = []
+    def strip_lead(events):
+        nonlocal strip_content_lead
+        if not strip_content_lead:
+            return events
+        stripped = []
+        for channel, sub, spans in events:
+            # An empty event is a phase marker, kept as it is
+            if channel == CONTENT and strip_content_lead and sub:
+                lead = len(sub) - len(sub.lstrip())
+                sub = sub[lead:]
+                strip_content_lead = not sub
+                if not sub:
+                    continue
+                # The stripped text's tokens go with it, as does one cut in two
+                while spans and lead > 0:
+                    lead -= spans[0][1]
+                    spans = spans[1:]
+            stripped.append((channel, sub, spans))
+        return stripped
 
-    def packet_logprobs(generation, content_chunk, held_out):
-        """
-        The logprobs of the content tokens whose text this packet outputs.
-        A chunk with a tag, or outside content, adds none of its own; the
-        text held before it either comes out first, as content, or went
-        into the tag.
-        """
-        nonlocal held_logprobs
-        if not content_chunk:
-            ready = held_logprobs if held_out else []
-            held_logprobs = []
-            return ready
-        held_logprobs += generation.get("logprobs_content") or []
-        # The held text is the end of the text fed: the last tokens' text
-        kept, chars = len(held_logprobs), 0
-        while kept and chars < parser.held:
-            kept -= 1
-            chars += len(held_logprobs[kept].token or "")
-        ready, held_logprobs = held_logprobs[:kept], held_logprobs[kept:]
-        return ready
+    def packet(events):
+        """The events as consumers get them, and a list of logprobs for each."""
+        events = strip_lead(tools_as_text(merge(events)))
+        return (
+            [(channel, sub) for channel, sub, _ in events],
+            [
+                [entry for entries, _, clean in spans if clean for entry in entries]
+                for _, _, spans in events
+            ],
+        )
 
     finished = False
     new_generation = None
@@ -1499,15 +1640,11 @@ async def iter_generation_events(
             text = generation.get("text", "")
             finish_reason = generation.get("finish_reason")
 
-            events = parser.feed(text) if text else []
-            # All of the chunk's text is content: no tag, and still in content
-            content_chunk = not (text and parser.saw_tag) and parser.in_content
-            held_out = parser.held_out if text else 0
+            events = feed(chunk_units(text, generation.get("logprobs_content")))
             if finish_reason:
-                events += parser.finish()
+                events += flush()
                 finished = True
-            events = strip_lead(tools_as_text(events))
-            logprobs = packet_logprobs(generation, content_chunk, held_out)
+            events, spans = packet(events)
 
             if parser.in_reasoning != phase_applied and not finish_reason:
                 # Retried on the next chunk if the backend can't switch yet
@@ -1535,7 +1672,8 @@ async def iter_generation_events(
                 "events": events,
                 "tool_format": tool_format,
                 "use_tool": use_tool,
-                "logprobs": logprobs,
+                # A list for each event: the logprobs of its content text
+                "logprobs": spans,
             }
             if finish_reason:
                 break
@@ -1544,14 +1682,14 @@ async def iter_generation_events(
             # The generation ended without a finish (its job cancelled): the
             # text the parser holds back, as the possible start of a tag, is
             # output all the same, as a last packet without a finish reason
-            events = strip_lead(tools_as_text(parser.finish()))
+            events, spans = packet(flush())
             if events:
                 yield {
                     "generation": {},
                     "events": events,
                     "tool_format": tool_format,
                     "use_tool": use_tool,
-                    "logprobs": held_logprobs,
+                    "logprobs": spans,
                 }
     finally:
         if new_generation is not None:
@@ -1775,7 +1913,7 @@ async def stream_generate_chat_completion(
         # Create a stream collector for each choice
         remaining_n = data.n
         for idx in range(0, data.n):
-            task_gen_params = data.model_copy(deep=True)
+            task_gen_params = data.for_choice(idx)
             request_id = _parse_gen_request_id(data.n, request.state.id, idx)
             gen_task = asyncio.create_task(
                 _chat_stream_collector(
@@ -1900,7 +2038,7 @@ async def generate_chat_completion(
 
         # Create a stream collector for each choice
         for idx in range(0, data.n):
-            task_gen_params = data.model_copy(deep=True)
+            task_gen_params = data.for_choice(idx)
             request_id = _parse_gen_request_id(data.n, request.state.id, idx)
             gen_task = asyncio.create_task(
                 _chat_stream_collector(

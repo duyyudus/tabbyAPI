@@ -18,12 +18,15 @@ class ChatCompletionLogprobLeaf(BaseModel):
     token: str
     token_id: Optional[int] = None  # not standard but widely adopted
     logprob: float
+    # The token's own bytes: its text is U+FFFD where it holds part of a character
+    bytes: Optional[List[int]] = None
 
 
 class ChatCompletionLogprob(BaseModel):
     token: str
     token_id: Optional[int] = None  # not standard but widely adopted
     logprob: float
+    bytes: Optional[List[int]] = None
     top_logprobs: Optional[List[ChatCompletionLogprobLeaf]] = Field(default_factory=list)
 
 

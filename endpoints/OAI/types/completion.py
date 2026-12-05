@@ -1,6 +1,6 @@
 """Completion API protocols"""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from time import time
 from typing import Dict, List, Optional, Union
 from uuid import uuid4
@@ -62,6 +62,64 @@ class CompletionRequest(CommonCompletionRequest):
     # Prompt can also contain token ids, but that's out of scope
     # for this project.
     prompt: Union[str, List[str]]
+
+    suffix: Optional[str] = Field(
+        default=None,
+        description=(
+            "Text that comes after the completion: the model fills in the middle "
+            "between the prompt and this, using its fill-in-the-middle tokens. A model "
+            "without them fails the request. An empty suffix is the same as none."
+        ),
+    )
+    echo: Optional[bool] = Field(
+        default=False,
+        description="Return the prompt in front of the completion.",
+    )
+    best_of: Optional[int] = Field(
+        default=None,
+        description=(
+            "Not implemented: only null or the value of n is accepted. Request n "
+            "choices and pick among them instead."
+        ),
+    )
+
+    @field_validator("suffix")
+    @classmethod
+    def empty_suffix_is_none(cls, value):
+        """Nothing after the completion is a plain completion."""
+
+        return value or None
+
+    @model_validator(mode="after")
+    def check_completion_options(self):
+        """Refuse options whose effect this server can't produce, naming why."""
+
+        if self.best_of is not None and self.best_of != self.n:
+            raise ValueError(
+                "best_of is not implemented: request n choices and pick among them instead"
+            )
+        if self.echo and self.suffix is not None:
+            raise ValueError("echo can't be combined with suffix")
+        # Legacy completions: logprobs N asks for each token's logprob and the N
+        # likeliest alternatives, so an explicit 0 asks for logprobs too
+        sent = self.sent("logprobs")
+        if self.echo and (sent or self.logprobs or self.top_logprobs):
+            raise ValueError(
+                "echo can't be combined with logprobs: that needs the prompt's "
+                "logprobs, which this server doesn't compute"
+            )
+        if sent and self.param_source("logprobs") != "forced":
+            if not self.sent("top_logprobs") and self.param_source("top_logprobs") != "forced":
+                self.top_logprobs = self.logprobs
+            self.logprobs = 1
+        # max_tokens 0 asks for the prompt alone with echo, but generates as many
+        # tokens as the context holds here
+        if self.echo and self.sent("max_tokens") and self.max_tokens == 0:
+            raise ValueError(
+                "echo with max_tokens 0 (the prompt alone) isn't supported: max_tokens 0 "
+                "means no limit here"
+            )
+        return self
 
 
 class ContinuationsRequest(BaseSamplerRequest):

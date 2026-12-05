@@ -30,6 +30,9 @@ class DummyRequestData:
     def model_dump(self, mode=None):
         return {}
 
+    def for_choice(self, index):
+        return self
+
 
 def request_with_id(request_id="request-id"):
     return SimpleNamespace(state=SimpleNamespace(id=request_id))

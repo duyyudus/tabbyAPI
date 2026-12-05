@@ -25,6 +25,10 @@ banned_strings:
 token_healing:
   override: false
   force: false
+# A fixed seed makes random sampling repeatable; -1 or empty is random
+seed:
+  override:
+  force: false
 # Commented out because the default is dynamically scaled
 #generate_window:
   #override: 512

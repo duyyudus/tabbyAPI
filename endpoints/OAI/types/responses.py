@@ -25,8 +25,8 @@ Parameters = Annotated[
     dict,
     BeforeValidator(lambda value: {"type": "object", "properties": {}} if value is None else value),
 ]
-# Replayed assistant turns can carry annotations and logprobs produced elsewhere.
-# They are accepted and dropped: none are generated here, so none are echoed back.
+# Replayed assistant turns can carry annotations and logprobs from earlier responses.
+# They are accepted and dropped: the model is given the text alone.
 Dropped = Annotated[list, BeforeValidator(lambda value: [])]
 
 
@@ -36,10 +36,31 @@ class InputText(WireModel):
 
 
 class OutputText(WireModel):
+    """Assistant text replayed in input."""
+
     type: Literal["output_text"] = "output_text"
     text: str = ""
     annotations: Dropped = Field(default_factory=list)
     logprobs: Dropped = Field(default_factory=list)
+
+
+class TopLogprob(WireModel):
+    token: str
+    logprob: float
+    bytes: list[int]
+
+
+class TokenLogprob(TopLogprob):
+    top_logprobs: list[TopLogprob] = Field(default_factory=list)
+
+
+class GeneratedText(WireModel):
+    """Assistant text this server generated, with its token logprobs when asked for."""
+
+    type: Literal["output_text"] = "output_text"
+    text: str = ""
+    annotations: list = Field(default_factory=list)
+    logprobs: list[TokenLogprob] = Field(default_factory=list)
 
 
 class InputImage(WireModel):
@@ -216,6 +237,9 @@ class ReasoningOptions(WireModel):
     summary: Literal["auto", "concise", "detailed", "none"] | None = None
 
 
+# The include that asks for the token logprobs of the output text
+LOGPROBS_INCLUDE = "message.output_text.logprobs"
+
 UNSUPPORTED = {
     "store": "this server is stateless and never persists a response, so store must be false",
     "background": "there is no job queue here, so background must be false",
@@ -269,8 +293,10 @@ class ResponsesRequest(WireModel):
     # An include is a request for available data, not a demand to invent it: any
     # include is accepted, and one whose data this server never produces yields
     # nothing. Raw local reasoning has no encrypted representation.
+    # message.output_text.logprobs is produced (see LOGPROBS_INCLUDE).
     include: list[str] = Field(default_factory=list)
-    # Likewise a request for token logprobs, which this server does not produce.
+    # The most likely alternatives to give with each token's logprob, when the
+    # logprobs are included
     top_logprobs: int | None = Field(default=None, ge=0, le=20)
 
     @field_validator("metadata")
@@ -323,7 +349,7 @@ class OutputMessage(WireModel):
     id: str = Field(default_factory=lambda: "msg_" + uuid4().hex)
     role: Literal["assistant"] = "assistant"
     status: Literal["in_progress", "completed", "incomplete"] = "in_progress"
-    content: list[OutputText] = Field(default_factory=list)
+    content: list[GeneratedText] = Field(default_factory=list)
 
 
 class InputTokenDetails(WireModel):

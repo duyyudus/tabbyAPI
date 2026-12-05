@@ -15,6 +15,7 @@ from common import model
 from common.auth import check_api_key
 from common.networking import add_request_id
 from endpoints.OAI.responses_router import router
+from endpoints.OAI.types.chat_completion import ChatCompletionLogprob, ChatCompletionLogprobLeaf
 from endpoints.OAI.types.responses import ResponsesRequest
 from endpoints.OAI.utils.chat_completion import _chat_stream_collector, iter_generation_events
 from endpoints.OAI.utils.responses import (
@@ -303,19 +304,26 @@ class InputTests(unittest.TestCase):
             self.assertIn(expected, caught.exception.errors()[0]["msg"])
 
     def test_data_requests_accepted_but_unproduced(self):
-        """An include asks for available data; none of it exists, and none is invented."""
+        """An include asks for available data; data that doesn't exist isn't invented."""
         data = ResponsesRequest(
             input="x",
             top_logprobs=5,
-            include=[
-                "reasoning.encrypted_content",
-                "message.output_text.logprobs",
-                "web_search_call.results",
-            ],
+            include=["reasoning.encrypted_content", "web_search_call.results"],
         )
-        self.assertEqual(len(data.include), 3)
+        self.assertEqual(len(data.include), 2)
         chat, _ = adapt_request(data)
         self.assertEqual([m.content for m in chat.messages], ["x"])
+        # top_logprobs alone doesn't ask for logprobs; the include does
+        self.assertFalse(chat.logprobs)
+
+    def test_logprobs_include(self):
+        data = ResponsesRequest(input="x", top_logprobs=5, include=["message.output_text.logprobs"])
+        chat, _ = adapt_request(data)
+        self.assertEqual((chat.logprobs, chat.top_logprobs), (1, 5))
+        chat, _ = adapt_request(
+            ResponsesRequest(input="x", include=["message.output_text.logprobs"])
+        )
+        self.assertEqual((chat.logprobs, chat.top_logprobs), (1, 0))
 
     def test_advisory_fields_accepted_and_ignored(self):
         """Routing and telemetry hints cannot change generation, so they must not 400."""
@@ -1653,3 +1661,306 @@ class CancellationScopeTests(unittest.IsolatedAsyncioTestCase):
                 tasks.cancel_scope.cancel()
         self.assertTrue(container.closed)
         self.assertTrue(disconnect.cleaned)
+
+
+def lp(token, logprob=-0.5, tops=(), raw=None):
+    """A backend token logprob, which comes in chat completion form."""
+    return ChatCompletionLogprob(
+        token=token,
+        logprob=logprob,
+        bytes=raw,
+        top_logprobs=[ChatCompletionLogprobLeaf(token=t, logprob=p) for t, p in tops],
+    )
+
+
+def logprob_packet(events, logprobs, **generation):
+    """A packet whose logprobs are those of its first content text."""
+    spans = [[] for _ in events]
+    first = next((i for i, (channel, _) in enumerate(events) if channel == CONTENT), None)
+    if first is not None:
+        spans[first] = logprobs
+    return {**packet(events, **generation), "logprobs": spans}
+
+
+class LogprobTests(unittest.IsolatedAsyncioTestCase):
+    """With message.output_text.logprobs included, output text carries its token logprobs."""
+
+    def make(self, **kwargs):
+        data = ResponsesRequest(input="hello", include=["message.output_text.logprobs"], **kwargs)
+        _, tools = adapt_request(data)
+        return ResponsesAccumulator(data, tools, "test-model")
+
+    def test_text_events_and_part(self):
+        acc = self.make(top_logprobs=1)
+        events = acc.start()
+        events += acc.consume(logprob_packet([(CONTENT, "hé")], [lp("hé", -0.25, [("hé", -0.25)])]))
+        events += acc.consume(logprob_packet([(CONTENT, "llo")], [lp("llo", -1.0)]))
+        events += acc.finish(finish())
+        deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+        first = {
+            "token": "hé",
+            "logprob": -0.25,
+            "bytes": [104, 195, 169],
+            "top_logprobs": [{"token": "hé", "logprob": -0.25, "bytes": [104, 195, 169]}],
+        }
+        second = {"token": "llo", "logprob": -1.0, "bytes": [108, 108, 111], "top_logprobs": []}
+        self.assertEqual([d["logprobs"] for d in deltas], [[first], [second]])
+        done = next(e for e in events if e["type"] == "response.output_text.done")
+        self.assertEqual(done["logprobs"], [first, second])
+        part = events[-1]["response"]["output"][0]["content"][0]
+        self.assertEqual(part["logprobs"], [first, second])
+
+    def test_no_probability_is_finite(self):
+        acc = self.make()
+        acc.start()
+        acc.consume(logprob_packet([(CONTENT, "x")], [lp("x", float("-inf"), [("y", 0.0)])]))
+        events = acc.finish(finish())
+        entry = events[-1]["response"]["output"][0]["content"][0]["logprobs"][0]
+        self.assertEqual(entry["logprob"], -1000.0)
+        json.dumps(events[-1], allow_nan=False)
+
+    def test_reasoning_and_tool_text_have_none(self):
+        acc = self.make(tools=[FUNCTION])
+        acc.start()
+        acc.consume(logprob_packet([(REASONING, "hmm")], []))
+        acc.consume(logprob_packet([(CONTENT, "ok")], [lp("ok")]))
+        acc.consume(logprob_packet([(TOOL, tool_text())], []))
+        events = acc.finish(finish())
+        output = events[-1]["response"]["output"]
+        self.assertEqual(
+            [item["type"] for item in output], ["reasoning", "message", "function_call"]
+        )
+        self.assertEqual([e["token"] for e in output[1]["content"][0]["logprobs"]], ["ok"])
+
+    def test_text_held_behind_a_call_keeps_its_logprobs(self):
+        acc = self.make(tools=[FUNCTION])
+        acc.start()
+        acc.consume(logprob_packet([(TOOL, tool_text())], []))
+        acc.consume(logprob_packet([(CONTENT, "done")], [lp("do"), lp("ne")]))
+        events = acc.finish(finish())
+        message = next(i for i in events[-1]["response"]["output"] if i["type"] == "message")
+        self.assertEqual(message["content"][0]["text"], "done")
+        self.assertEqual([e["token"] for e in message["content"][0]["logprobs"]], ["do", "ne"])
+
+    def test_without_the_include(self):
+        data = ResponsesRequest(input="hello")
+        _, tools = adapt_request(data)
+        acc = ResponsesAccumulator(data, tools, "test-model")
+        acc.start()
+        events = acc.consume(packet([(CONTENT, "hi")]))
+        events += acc.finish(finish())
+        delta = next(e for e in events if e["type"] == "response.output_text.delta")
+        self.assertEqual(delta["logprobs"], [])
+        self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["logprobs"], [])
+
+    async def endpoint(self, body, chunks=None):
+        container = FakeContainer(
+            chunks
+            or [
+                {
+                    "text": "hel",
+                    "logprobs_content": [lp("hel", -0.1, [("hel", -0.1), ("he", -3.0)])],
+                },
+                {"text": "lo", "logprobs_content": [lp("lo", -0.2, [("lo", -0.2), ("p", -4.0)])]},
+                finish(),
+            ]
+        )
+        seen = []
+        generate = container.stream_generate
+
+        def capture(request_id, prompt, params, *args, **kwargs):
+            seen.append(params)
+            return generate(request_id, prompt, params, *args, **kwargs)
+
+        container.stream_generate = capture
+        with (
+            patch.object(model, "container", container),
+            patch.object(model, "check_context_length"),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=make_app()), base_url="http://test"
+            ) as client:
+                response = await client.post("/v1/responses", json=body)
+        return response, seen
+
+    async def test_endpoint_non_streaming(self):
+        # The Response is validated again on its way out: the logprobs must survive it
+        response, seen = await self.endpoint(
+            {"input": "hi", "include": ["message.output_text.logprobs"], "top_logprobs": 2}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((seen[0].logprobs, seen[0].top_logprobs), (1, 2))
+        part = response.json()["output"][0]["content"][0]
+        self.assertEqual(part["text"], "hello")
+        self.assertEqual([e["token"] for e in part["logprobs"]], ["hel", "lo"])
+        self.assertEqual([t["token"] for t in part["logprobs"][1]["top_logprobs"]], ["lo", "p"])
+
+    async def test_endpoint_streaming(self):
+        response, _ = await self.endpoint(
+            {"input": "hi", "include": ["message.output_text.logprobs"], "stream": True}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(line[len("data: ") :])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+        self.assertEqual([d["delta"] for d in deltas], ["hel", "lo"])
+        self.assertEqual([[e["token"] for e in d["logprobs"]] for d in deltas], [["hel"], ["lo"]])
+
+    def test_preset_logprobs_without_the_include(self):
+        """A sampler preset can't make logprobs part of the response."""
+        preset = {"logprobs": {"override": 1}, "top_logprobs": {"override": 3}}
+        with server_overrides(preset):
+            chat, _ = adapt_request(ResponsesRequest(input="x"))
+            self.assertEqual((chat.logprobs, chat.top_logprobs), (0, 0))
+            data = ResponsesRequest(input="hello")
+            _, tools = adapt_request(data)
+        # A forced preset still has the backend produce them: they don't go out
+        acc = ResponsesAccumulator(data, tools, "test-model")
+        acc.start()
+        events = acc.consume(logprob_packet([(CONTENT, "hi")], [lp("hi")]))
+        events += acc.finish(finish())
+        delta = next(e for e in events if e["type"] == "response.output_text.delta")
+        self.assertEqual(delta["logprobs"], [])
+        self.assertEqual(events[-1]["response"]["output"][0]["content"][0]["logprobs"], [])
+
+    def test_alternatives_capped_at_top_logprobs(self):
+        """A forced preset can have the backend give more than the request asked for."""
+        tops = [("a", -0.1), ("b", -2.0), ("c", -3.0)]
+        for asked, expected in ((None, []), (1, ["a"]), (2, ["a", "b"]), (5, ["a", "b", "c"])):
+            acc = self.make(**({} if asked is None else {"top_logprobs": asked}))
+            acc.start()
+            acc.consume(logprob_packet([(CONTENT, "a")], [lp("a", -0.1, tops)]))
+            events = acc.finish(finish())
+            entry = events[-1]["response"]["output"][0]["content"][0]["logprobs"][0]
+            self.assertEqual([t["token"] for t in entry["top_logprobs"]], expected, asked)
+
+    def test_raw_token_bytes(self):
+        # Three tokens of one character, each decoding to U+FFFD on its own
+        globe = "🌍".encode()
+        acc = self.make()
+        acc.start()
+        acc.consume(
+            logprob_packet(
+                [(CONTENT, "🌍")],
+                [
+                    lp("\ufffd", raw=list(globe[:2])),
+                    lp("\ufffd", raw=list(globe[2:3])),
+                    lp("\ufffd", raw=list(globe[3:])),
+                ],
+            )
+        )
+        events = acc.finish(finish())
+        entries = events[-1]["response"]["output"][0]["content"][0]["logprobs"]
+        self.assertEqual(b"".join(bytes(e["bytes"]) for e in entries), globe)
+
+    async def test_endpoint_text_on_both_sides_of_reasoning(self):
+        """Each output text keeps its own tokens' logprobs, when one chunk holds both."""
+        chunk = {
+            "text": "A<think>think</think>B",
+            "logprobs_content": [lp("A"), lp("<think>"), lp("think"), lp("</think>"), lp("B")],
+        }
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response, _ = await self.endpoint(
+                    {"input": "hi", "include": ["message.output_text.logprobs"], "stream": stream},
+                    [chunk, finish()],
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                if stream:
+                    events = [
+                        json.loads(line[len("data: ") :])
+                        for line in response.text.splitlines()
+                        if line.startswith("data: ")
+                    ]
+                    deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+                    self.assertEqual(
+                        [(d["delta"], [e["token"] for e in d["logprobs"]]) for d in deltas],
+                        [("A", ["A"]), ("B", ["B"])],
+                    )
+                    output = events[-1]["response"]["output"]
+                else:
+                    output = response.json()["output"]
+                messages = [
+                    (
+                        item["content"][0]["text"],
+                        [e["token"] for e in item["content"][0]["logprobs"]],
+                    )
+                    for item in output
+                    if item["type"] == "message"
+                ]
+                self.assertEqual(messages, [("A", ["A"]), ("B", ["B"])])
+
+    async def test_endpoint_stripped_json_lead(self):
+        response, _ = await self.endpoint(
+            {
+                "input": "hi",
+                "include": ["message.output_text.logprobs"],
+                "text": {"format": {"type": "json_object"}},
+                "stream": True,
+            },
+            [
+                {"text": "   ", "logprobs_content": [lp("   ")]},
+                {"text": "{}", "logprobs_content": [lp("{}")]},
+                finish(),
+            ],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        events = [
+            json.loads(line[len("data: ") :])
+            for line in response.text.splitlines()
+            if line.startswith("data: ")
+        ]
+        deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+        self.assertEqual(
+            [(d["delta"], [e["token"] for e in d["logprobs"]]) for d in deltas], [("{}", ["{}"])]
+        )
+
+    async def test_endpoint_tag_split_across_tokens(self):
+        pieces = ["<think>", "hmm", "</", "think", ">\n", "Answer"]
+        response, _ = await self.endpoint(
+            {"input": "hi", "include": ["message.output_text.logprobs"]},
+            [{"text": "".join(pieces), "logprobs_content": [lp(p) for p in pieces]}, finish()],
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        part = next(i for i in response.json()["output"] if i["type"] == "message")["content"][0]
+        self.assertEqual(part["text"], "\nAnswer")
+        self.assertEqual([e["token"] for e in part["logprobs"]], ["Answer"])
+
+    async def test_endpoint_json_after_a_split_tag(self):
+        pieces = ["<think>", "hmm", "</", "think", ">\n", "{}"]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response, _ = await self.endpoint(
+                    {
+                        "input": "hi",
+                        "include": ["message.output_text.logprobs"],
+                        "text": {"format": {"type": "json_object"}},
+                        "stream": stream,
+                    },
+                    [
+                        {"text": "".join(pieces), "logprobs_content": [lp(p) for p in pieces]},
+                        finish(),
+                    ],
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                if stream:
+                    events = [
+                        json.loads(line[len("data: ") :])
+                        for line in response.text.splitlines()
+                        if line.startswith("data: ")
+                    ]
+                    deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+                    self.assertEqual(
+                        [(d["delta"], [e["token"] for e in d["logprobs"]]) for d in deltas],
+                        [("{}", ["{}"])],
+                    )
+                    output = events[-1]["response"]["output"]
+                else:
+                    output = response.json()["output"]
+                part = next(i for i in output if i["type"] == "message")["content"][0]
+                self.assertEqual(
+                    (part["text"], [e["token"] for e in part["logprobs"]]), ("{}", ["{}"])
+                )

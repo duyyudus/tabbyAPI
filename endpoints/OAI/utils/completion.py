@@ -230,8 +230,13 @@ async def _stream_collector(
     mc = model.container
     full_content = ""
     collected_logprobs = []
+    # The prompt goes out in front of the completion: a stream's first text
+    echo = prompt if getattr(params, "echo", False) else ""
 
     try:
+        if echo and streaming_mode:
+            await gen_queue.put({"index": task_idx, "delta_content": echo})
+
         new_generation = mc.stream_generate(
             request_id,
             prompt,
@@ -286,10 +291,11 @@ async def _stream_collector(
 
         # In non-streaming mode, return everything as a single result
         if not streaming_mode:
-            has_content = bool(full_content.strip())
             if len(collected_logprobs):
                 generation["logprob_response"] = ChatCompletionLogprobs(content=collected_logprobs)
-            generation["content"] = full_content if has_content else ""
+            # Whitespace is text like any other here: it can be all a fill-in-the-
+            # middle insertion is, and a stream sends it too
+            generation["content"] = echo + full_content
             return generation
 
     except Exception as e:
@@ -338,7 +344,7 @@ async def stream_generate_completion(
             for n_idx in range(0, data.n):
                 idx = p_idx * data.n + n_idx
 
-                task_gen_params = data.model_copy(deep=True)
+                task_gen_params = data.for_choice(idx)
                 request_id = _parse_gen_request_id(total_n, request.state.id, idx)
 
                 gen_task = asyncio.create_task(
@@ -499,7 +505,7 @@ async def generate_completion(
             for n_idx in range(0, data.n):
                 idx = p_idx * data.n + n_idx
 
-                task_gen_params = data.model_copy(deep=True)
+                task_gen_params = data.for_choice(idx)
                 request_id = _parse_gen_request_id(total_n, request.state.id, idx)
 
                 gen_task = asyncio.create_task(
