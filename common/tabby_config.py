@@ -123,8 +123,13 @@ class TabbyConfig(TabbyConfigModel):
         for message in inline_loading_warnings(merged_config):
             logger.warning(message)
 
-    def _from_file(self, config_path: pathlib.Path):
-        """loads config from a given file path"""
+    def _from_file(self, config_path: pathlib.Path, required: bool = False):
+        """
+        Loads config from a given file path. An empty file is an empty config. A file
+        that is missing or doesn't load is skipped with a message (the defaults apply),
+        unless required: the file named with --config, which would otherwise start a
+        server on the defaults (port 5000, no model) instead of the one asked for.
+        """
 
         legacy = False
         cfg = {}
@@ -133,6 +138,12 @@ class TabbyConfig(TabbyConfigModel):
         try:
             with open(str(config_path.resolve()), "r", encoding="utf8") as config_file:
                 cfg = yaml.load(config_file)
+                if cfg is None:
+                    cfg = {}
+                if not isinstance(cfg, dict):
+                    raise ValueError(
+                        f"expected sections such as network: and model:, got a {type(cfg).__name__}"
+                    )
 
                 # NOTE: Remove migration wrapper after a period of time
                 # load legacy config files
@@ -159,9 +170,16 @@ class TabbyConfig(TabbyConfigModel):
                     for key in unmigrated_log_keys:
                         cfg["logging"][f"log_{key}"] = cfg["logging"][key]
                         del cfg["logging"][key]
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if required:
+                raise SystemExit(f"ERROR: The config file '{config_path}' cannot be found") from exc
             logger.info(f"The '{config_path.name}' file cannot be found")
         except Exception as exc:
+            if required:
+                raise SystemExit(
+                    f"ERROR: The YAML config from '{config_path}' couldn't load because of "
+                    f"the following error:\n\n{exc}"
+                ) from exc
             logger.error(
                 f"The YAML config from '{config_path.name}' couldn't load because of "
                 f"the following error:\n\n{exc}"
@@ -220,7 +238,7 @@ class TabbyConfig(TabbyConfigModel):
         config_override = (args.get("config") or {}).get("config")
         if config_override:
             logger.info(f"Using config file {config_override}")
-            return self._from_file(pathlib.Path(config_override))
+            return self._from_file(pathlib.Path(config_override), required=True)
 
         # config.yml is read only when no action (such as exporting the OpenAPI spec)
         # is being run instead of the server

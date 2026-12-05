@@ -9,8 +9,11 @@ removes keys from its trial configs on purpose). Command line values override
 the file instead of being ignored.
 """
 
+from unittest.mock import patch
+
 import pytest
 
+from common import tabby_config
 from common.tabby_config import TabbyConfig
 
 
@@ -87,3 +90,29 @@ def test_environment_overrides_the_file_and_the_command_line_overrides_both(work
     )
     assert cfg["network"]["port"] == "8500"
     assert cfg["network"]["host"] == "192.168.1.2"
+
+
+def test_an_empty_config_file_is_an_empty_config(workdir):
+    path = write_config(workdir, "")
+    with patch.object(tabby_config.logger, "error") as error:
+        cfg = TabbyConfig()._merged_sources({"config": {"config": path}})
+    # The command line's own config section names the file; nothing else is set
+    assert not any(value for key, value in cfg.items() if key != "config")
+    error.assert_not_called()
+
+
+def test_a_config_file_given_with_config_must_load(workdir):
+    # It used to be skipped with a message, starting a server on the defaults
+    # (port 5000, no model) instead of the one asked for
+    with pytest.raises(SystemExit, match="cannot be found"):
+        TabbyConfig()._merged_sources({"config": {"config": str(workdir / "missing.yml")}})
+    for text in ("network: [unclosed\n", "- a\n- list\n"):
+        path = write_config(workdir, text, name="broken.yml")
+        with pytest.raises(SystemExit, match="couldn't load"):
+            TabbyConfig()._merged_sources({"config": {"config": path}})
+
+
+def test_a_broken_config_yml_still_falls_back_to_the_defaults(workdir):
+    (workdir / "config.yml").write_text("network: [unclosed\n")
+    cfg = TabbyConfig()._merged_sources({"config": {}, "network": {"port": "9000"}})
+    assert cfg["network"] == {"port": "9000"}

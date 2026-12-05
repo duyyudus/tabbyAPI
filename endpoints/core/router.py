@@ -19,7 +19,7 @@ from common.networking import (
     run_with_request_disconnect,
 )
 from common.tabby_config import config
-from common.templating import PromptTemplate, get_all_templates
+from common.templating import PromptTemplate, TemplateLoadError, get_all_templates
 from common.utils import unwrap
 from common.health import HealthManager
 from common.optional_dependencies import package_version_info
@@ -747,7 +747,7 @@ async def switch_template(data: TemplateSwitchRequest):
     try:
         template_path = pathlib.Path("templates") / data.prompt_template_name
         model.container.prompt_template = await PromptTemplate.from_file(template_path)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, TemplateLoadError) as e:
         error_message = handle_request_error(
             f"The template name {data.prompt_template_name} doesn't exist. "
             + "Check the spelling?",

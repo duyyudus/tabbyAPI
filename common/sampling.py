@@ -3,7 +3,6 @@
 import aiofiles
 import json
 import pathlib
-from pydantic_core import ValidationError
 from ruamel.yaml import YAML
 from copy import deepcopy
 from common.logger import xlogger
@@ -616,11 +615,13 @@ class BaseSamplerRequest(BaseModel):
             apply_forced_sampler_overrides(self)
             self._overrides_seen = deepcopy(overrides_container.effective())
 
+        # ValueError, which pydantic reports as a validation error (a 422). Its
+        # ValidationError can't be raised with a message: that is a TypeError
         if self.min_temp and self.max_temp and self.min_temp > self.max_temp:
-            raise ValidationError("min temp cannot be more then max temp")
+            raise ValueError("min_temp cannot be more than max_temp")
 
         if self.min_tokens and self.max_tokens and self.min_tokens > self.max_tokens:
-            raise ValidationError("min tokens cannot be more then max tokens")
+            raise ValueError("min_tokens cannot be more than max_tokens")
 
         # llama.cpp's window parameter uses 0 for "off" where dry_range uses 0
         # for "whole context", so it maps onto dry_range explicitly
