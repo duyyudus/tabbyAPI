@@ -304,15 +304,16 @@ class ModelConfig(BaseConfigModel):
     max_seq_len: Optional[int] = Field(
         None,
         description=(
-            "Max sequence length (default: 4096).\nSet to -1 to fetch from the model's config.json"
+            "Max sequence length (default: min(max_position_embeddings, cache_size)).\n"
+            "Set to -1 to fetch from the model's config.json"
         ),
         ge=-1,
     )
     cache_size: Optional[int] = Field(
         None,
         description=(
-            "Size of the prompt cache to allocate (default: max_seq_len).\n"
-            "Must be a multiple of 256 and can't be less than max_seq_len."
+            "Size of the key/value cache to allocate, in tokens (default: max_seq_len).\n"
+            "Must be a multiple of 256. A smaller value also limits max_seq_len."
         ),
         multiple_of=256,
         gt=0,
@@ -498,7 +499,7 @@ class ModelConfig(BaseConfigModel):
         None,
         description=(
             "Set the maximum number of generation jobs that can run concurrently\n"
-            "The default maximum batch size for transformer architectures is 32. Recurrent\n"
+            "The default maximum batch size for transformer architectures is 128. Recurrent\n"
             "models with linear or sliding attention use more VRAM to support larger batches,\n"
             "so the default value is reduced to 4. If you do not require concurrency at all, you\n"
             "can reduce it further to minimize VRAM overhead."
@@ -819,7 +820,7 @@ class DraftModelConfig(BaseConfigModel):
         False,
         description=(
             "Adjust number of draft tokens dynamically based on observed acceptance rates.\n"
-            "Ceiling is given by num_draft_tokens."
+            "Ceiling is given by draft_num_tokens."
         ),
     )
     draft_confidence: Optional[float] = Field(

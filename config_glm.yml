@@ -33,6 +33,18 @@ network:
   # Disable fetching external content in response to requests,such as images from URLs.
   disable_fetch_requests: false
 
+  # Allow fetching images from loopback, private and link-local addresses
+  # (localhost, your LAN, cloud metadata services). Off by default, so a client
+  # can't get the server to call services only it can reach.
+  allow_private_fetch_requests: false
+
+  # Review tool calls for Claude Code's auto mode on the Anthropic Messages
+  # endpoint (default: True). In auto mode, Claude Code asks the server to judge
+  # each tool call before it runs and refuses calls that need the check when no
+  # verdict comes back. The loaded model reviews them in a short second generation.
+  # When off, auto mode reports its check as unavailable and refuses those calls.
+  auto_mode_review: true
+
   # Send tracebacks over the API (default: False).
   # NOTE: Only enable this for debug purposes.
   send_tracebacks: false
@@ -50,9 +62,15 @@ network:
   # Generation requests are already logged in detail; this adds the rest, such as model list and health polls.
   access_log: false
 
-  # Serve the built-in chat client at /ui (default: True).
-  # A static page for testing models and settings; it only uses the
-  # regular API, so it does nothing until a browser opens it.
+  # Serve a Prometheus-compatible /metrics endpoint (default: False).
+  # Metric names follow llama.cpp's under a tabbyapi: prefix, and the token counters move
+  # during a generation. Requires an API key unless disable_auth is set.
+  enable_metrics: false
+
+  # Serve the built-in chat client at /ui and the status page at
+  # /ui/status (default: True). Static pages for testing models and
+  # settings, loading models and watching the server; they only use
+  # the regular API, so they do nothing until a browser opens them.
   web_ui: true
 
 # Options for logging
@@ -74,6 +92,12 @@ logging:
   # Prefix console log lines with the time of day (default: True).
   # The log files under logs/ always carry full timestamps.
   log_timestamps: true
+
+  # Print the API and admin keys to the console at startup (default: True).
+  # Set to false to log only how many keys api_tokens.yml holds, for consoles or log
+  # files that others can read. The web UI links printed at startup then leave out the
+  # admin key as well.
+  log_auth_keys: true
 
   # Write every /v1/chat/completions request to logs/debug/ as JSON (default: False).
   # Also saves the fully templated prompt (the exact text sent to the tokenizer)
@@ -123,14 +147,18 @@ model:
   # Set to -1 to fetch from the model's config.json
   max_seq_len: 299520
 
-  # Size of the key/value cache to allocate, in tokens (default: 4096).
-  # Must be a multiple of 256.
+  # Size of the key/value cache to allocate, in tokens (default: max_seq_len).
+  # Must be a multiple of 256. A smaller value also limits max_seq_len.
   cache_size:
 
   # Enable different cache modes for VRAM savings (default: FP16).
   # Specify the pair k_bits,v_bits where k_bits and v_bits are integers from 2-8 (i.e. 8,8).
   # The legacy values 'FP16', 'Q8', 'Q6', 'Q4' are also accepted.
   cache_mode: FP16
+
+  # Store GatedDeltaNet/KDA recurrent state in FP32 instead of FP16 (default: False).
+  # Uses twice the state and checkpoint memory; scans compute in FP32 either way.
+  recurrent_state_fp32: false
 
   # Load model with tensor parallelism.
   # Falls back to autosplit if GPU split isn't provided.
@@ -159,6 +187,14 @@ model:
   # Used both with and without tensor parallelism.
   gpu_split: []
 
+  # Where a layer split puts the attention layers of models whose layers share K/V pools,
+  # such as DeepSeek-V4.1 (default: unset, the first GPU of the split). A GPU index pins them
+  # to that GPU. local keeps each attention layer on its own layer's GPU and copies the shared
+  # pools to the GPUs that read them: faster multi-GPU prefill, but more VRAM on those GPUs
+  # (a split may need a higher cpu_moe_split_experts). No effect on other models, one GPU or
+  # tensor parallelism.
+  attn_device:
+
   # Number of mixture-of-expert layers to offload to CPU inference (default: 0)
   # Only affects MoE models. Set a large value such as 999 to offload all layers
   # Mutually exclusive with cpu_moe_split_experts.
@@ -175,6 +211,13 @@ model:
   # Applies to both cpu_moe_offload_layers and cpu_moe_split_experts. When unset,
   # defers to the EXL3_MOE_CPU_THREADS environment variable, then half the CPU core count.
   cpu_moe_threads:
+
+  # Keep the CPU MoE worker's expert weights in shared, page-locked memory (default: None).
+  # Streamed prefill then copies experts straight from it to the GPU, and cpu_moe_split_experts
+  # can promote frequently used experts into spare VRAM slots on the fly. Costs about 0.2 s per
+  # GiB of offloaded experts at load. Only has an effect with cpu_moe_offload_layers or
+  # cpu_moe_split_experts. When unset, defers to the EXL3_MOE_PINNED_ARENA environment variable.
+  cpu_moe_pinned_arena:
 
   # RYS layer map for the exllamav3 backend (default: unset).
   # Either a list of layer indices or a string spec of comma-separated ints and
@@ -221,11 +264,31 @@ model:
   output_chunking: true
 
   # Set the maximum number of generation jobs that can run concurrently
-  # The default maximum batch size for transformer architectures is 32. Recurrent
+  # The default maximum batch size for transformer architectures is 128. Recurrent
   # models with linear or sliding attention use more VRAM to support larger batches,
   # so the default value is reduced to 4. If you do not require concurrency at all, you
   # can reduce it further to minimize VRAM overhead.
   max_batch_size: 2
+
+  # Ingest prompts first when requests overlap (default: False).
+  # Requests that are generating pause while a new prompt is ingested, and prompts
+  # are ingested one at a time, shortest first, each getting its first token when
+  # it finishes. By default a prompt that arrives during generation is ingested in
+  # small slices between generation steps, which suits models that run entirely on
+  # GPUs. With experts offloaded to the CPU or a layer split over slow links, each
+  # slice takes seconds and stops the pipelined prefill, so both requests slow down.
+  # Only matters with max_batch_size above 1. Needs the patched ExLlamaV3
+  # (developer.exllamav3_path).
+  prefill_priority: false
+
+  # With prefill_priority: seconds that generating requests can be paused before
+  # they get a turn of decode_slice seconds, plus the time to finish the prompt
+  # chunks in flight (default: 0, paused until no prompt is left).
+  prefill_slice: 0.0
+
+  # With prefill_priority and prefill_slice: seconds of generation per turn
+  # (default: 2.0).
+  decode_slice: 2.0
 
   # Tokens between recurrent state checkpoints near the end of the prompt and
   # during generation (default: None, the engine's per-architecture default,
@@ -267,6 +330,13 @@ model:
   #     override: 0.5
   #     force: false
   sampling:
+
+  # Take fallback sampling values from the model's generation_config.json (default: False).
+  # The temperature, top_k, top_p, min_p and repetition_penalty it sets apply to requests that
+  # omit them, ahead of the global sampling section; parameters the file doesn't set keep those
+  # fallbacks. do_sample: false means greedy decoding. The model's own sampling section still
+  # wins over the file.
+  use_generation_config: false
 
   # Warm up the model after loading (default: False).
   # Runs a short schedule of forward passes so kernel compilation, autotuning and CUDA graph
@@ -335,6 +405,15 @@ model:
   # docs for the supported formats. Leave blank to disable tool call parsing.
   tool_format: "glm4_5"
 
+  # Stream tool call arguments in chat completions while they are generated (default: False).
+  # By default a streamed chat completion sends its tool calls with its last chunk, once they
+  # parse completely, as the Messages and Responses APIs do. When True, formats with an
+  # incremental streamer (qwen3_coder) send each call's arguments in pieces as they are
+  # written, which shows the progress of long arguments, but before the call is checked: a
+  # call that then fails strict parsing keeps finish_reason stop, though a client that
+  # assembles the pieces may still run it.
+  stream_tool_arguments: false
+
   # Parse responses in the Harmony message format (gpt-oss models).
   # Auto-detected from the model's special tokens by default; set to true or false
   # to override. Setting 'tool_format: harmony' is equivalent to setting this to true.
@@ -379,14 +458,22 @@ draft_model:
 
   # Array of VRAM sizes to split between GPUs, in GB (default: []).
   # If this isn't filled in, the draft model is autosplit.
+  # Ignored for draft models that load alongside their target model
+  # (e.g. Gemma4 assistant drafters), which follow the target's split.
   draft_gpu_split: []
 
   # Number of tokens to draft per iteration (default: draft model default)
   draft_num_tokens: 2
 
   # Adjust number of draft tokens dynamically based on observed acceptance rates (default: False)
-  # Ceiling is given by num_draft_tokens.
+  # Ceiling is given by draft_num_tokens.
   dynamic_draft:
+
+  # Target acceptance probability for drafted positions when dynamic_draft is enabled
+  # (default: 0.4). Evaluated against an online mapping from drafter confidence scores
+  # to observed acceptance rates. Lower values keep longer drafts; higher values
+  # truncate more aggressively. Must be between 0 and 1. Ignored for n-gram drafting.
+  draft_confidence: 0.4
 
   # Minimum match length for exllamav3 n-gram drafting (default: 2).
   # Only used when draft_mode is ngram.
@@ -398,6 +485,18 @@ draft_model:
   # Longer values advance more tokens at prefill speed on a hit, and cost a wider
   # verification pass.
   hybrid_draft_tokens: 0
+
+  # Ceiling on the decoding rows of a speculative round, batch size times (1 + draft tokens)
+  # (default: 0, no ceiling). The draft window shrinks as the batch grows so that verifying
+  # drafts doesn't cost more than drafting saves at high concurrency.
+  draft_max_rows: 0
+
+  # Draft through a dynamic sparse LM head of this many vocabulary columns (default: 0, full
+  # head). Cuts draft latency for MTP and DFlash drafters, which share the target's head;
+  # verification keeps the full head so output is unaffected. The column set follows the token
+  # frequencies seen in prompts and generations, saved per tokenizer under the user cache
+  # directory. Layer-split loads only; ignored with tensor parallelism.
+  sparse_draft_head: 0
 
 # Options for Sampling
 sampling:
@@ -521,3 +620,10 @@ developer:
 
   # Seq server API key (default: None)
   seqlog_api_key:
+
+  # Load the exllamav3 Python package from this source checkout instead of the installed one
+  # (default: None). Point it at the directory that contains the exllamav3 package, e.g. a
+  # clone of a patched fork. The compiled extension comes from the checkout root when it holds an
+  # in-place build (python setup.py build_ext --inplace), otherwise from the installed wheel, in
+  # which case the checkout must not change C++/CUDA code relative to it.
+  exllamav3_path:

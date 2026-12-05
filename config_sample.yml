@@ -147,8 +147,8 @@ model:
   # Set to -1 to fetch from the model's config.json
   max_seq_len:
 
-  # Size of the key/value cache to allocate, in tokens (default: 4096).
-  # Must be a multiple of 256.
+  # Size of the key/value cache to allocate, in tokens (default: max_seq_len).
+  # Must be a multiple of 256. A smaller value also limits max_seq_len.
   cache_size:
 
   # Enable different cache modes for VRAM savings (default: FP16).
@@ -264,7 +264,7 @@ model:
   output_chunking: true
 
   # Set the maximum number of generation jobs that can run concurrently
-  # The default maximum batch size for transformer architectures is 32. Recurrent
+  # The default maximum batch size for transformer architectures is 128. Recurrent
   # models with linear or sliding attention use more VRAM to support larger batches,
   # so the default value is reduced to 4. If you do not require concurrency at all, you
   # can reduce it further to minimize VRAM overhead.
@@ -466,7 +466,7 @@ draft_model:
   draft_num_tokens:
 
   # Adjust number of draft tokens dynamically based on observed acceptance rates (default: False)
-  # Ceiling is given by num_draft_tokens.
+  # Ceiling is given by draft_num_tokens.
   dynamic_draft:
 
   # Target acceptance probability for drafted positions when dynamic_draft is enabled
