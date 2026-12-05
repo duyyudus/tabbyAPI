@@ -532,7 +532,7 @@ memory:
   sysmem_recurrent_cache: 4096
 
   # Size of system memory second-tier K/V cache, in MB (default: 0)
-  sysmem_kv_cache: 0
+  sysmem_kv_cache: 8192
 
   # Directory for a persistent third-tier cache on disk (default: None).
   # K/V pages entering the system memory tier and recurrent checkpoints are written through
