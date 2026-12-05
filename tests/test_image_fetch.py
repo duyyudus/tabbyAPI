@@ -76,9 +76,19 @@ class AddressPolicyTests(unittest.TestCase):
         "64:ff9b::a9fe:a9fe",
         "2002:7f00:1::1",
         "2002:a9fe:a9fe::1",
+        # SIIT IPv4-translated (RFC 2765), which Python counts as global
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:0:a00:1",
         "not an address",
     ]
-    ALLOWED = ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111", "64:ff9b::5db8:d822"]
+    ALLOWED = [
+        "93.184.216.34",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "64:ff9b::5db8:d822",
+        "::ffff:0:5db8:d822",
+    ]
 
     def test_only_public_addresses(self):
         for address in self.BLOCKED:
@@ -366,6 +376,39 @@ class OversizedImageTests(FetchErrorMixin, unittest.IsolatedAsyncioTestCase):
         detail = await self.fetch_error(url)
         self.assertIn("exceeds limit", detail)
         self.assertNotIn("DOS", detail)
+
+
+class DataUrlTests(FetchErrorMixin, unittest.IsolatedAsyncioTestCase):
+    async def test_data_url_forms(self):
+        encoded = base64.b64encode(png_bytes((8, 8))).decode()
+        wrapped = "\n".join(encoded[i : i + 76] for i in range(0, len(encoded), 76))
+        for url in (
+            "data:image/png;base64," + encoded,
+            # Wrapped as MIME encoders write it (base64.encodebytes)
+            "data:image/png;base64," + wrapped + "\n",
+            "data:image/png;base64," + encoded.replace("A", "A\r\n", 3),
+            # Subtypes with dashes, dots and pluses, and parameters
+            "data:image/x-png;base64," + encoded,
+            "data:image/vnd.microsoft.icon;base64," + encoded,
+            "data:image/svg+xml;base64," + encoded,
+            "data:image/png;name=a.png;base64," + encoded,
+            # Media types and the scheme are case-insensitive
+            "DATA:IMAGE/PNG;BASE64," + encoded,
+        ):
+            with self.subTest(url=url[:40]):
+                self.assertEqual((await get_image(url)).size, (8, 8))
+
+    async def test_bad_data_urls(self):
+        for url in (
+            "data:image/png," + base64.b64encode(png_bytes()).decode(),  # not base64
+            "data:image/;base64,eA==",
+        ):
+            with self.subTest(url=url[:40]):
+                detail = await self.fetch_error(url)
+                self.assertIn("base64 image", detail)
+        # Characters outside the alphabet are dropped, leaving nothing to read
+        detail = await self.fetch_error("data:image/png;base64,***")
+        self.assertIn("not a supported image format", detail)
 
 
 if __name__ == "__main__":

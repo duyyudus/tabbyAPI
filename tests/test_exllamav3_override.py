@@ -158,3 +158,81 @@ def test_version_lookups_are_redone_after_the_checkout(tmp_path):
         """
     )
     assert out.startswith("9.9.9 True")
+
+
+def test_namespace_package_already_imported_is_refused(tmp_path):
+    root = _make_checkout(tmp_path)
+    other = tmp_path / "other"
+    (other / "exllamav3").mkdir(parents=True)  # no __init__.py: a namespace package
+    # Built by hand: an installed exllamav3, a regular package, would win the import
+    out = _run(
+        f"""
+        import importlib.machinery, importlib.util, sys
+        spec = importlib.machinery.ModuleSpec("exllamav3", None, is_package=True)
+        spec.submodule_search_locations = [{str(other / "exllamav3")!r}]
+        sys.modules["exllamav3"] = importlib.util.module_from_spec(spec)
+        print(sys.modules["exllamav3"].__file__)
+        from common.exllamav3_override import use_exllamav3_checkout
+        try:
+            use_exllamav3_checkout({str(root)!r})
+        except RuntimeError as e:
+            print("refused", "namespace" in str(e))
+        """
+    )
+    assert out == "None\nrefused True"
+
+
+def _fake_extension(path) -> str:
+    """Code that puts an extension module loaded from path in sys.modules."""
+    return (
+        "import sys, types\n"
+        "ext = types.ModuleType('exllamav3_ext')\n"
+        f"ext.__file__ = {str(path)!r}\n"
+        "sys.modules['exllamav3_ext'] = ext\n"
+    )
+
+
+def _built_checkout(tmp_path):
+    import importlib.machinery
+
+    root = _make_checkout(tmp_path)
+    built = root / ("exllamav3_ext" + importlib.machinery.EXTENSION_SUFFIXES[0])
+    built.write_bytes(b"")
+    return root, built
+
+
+def test_installed_extension_is_refused_even_with_the_package_from_the_checkout(tmp_path):
+    # The package came from the checkout by other means (on sys.path), but the
+    # extension it met is not the checkout's build
+    root, built = _built_checkout(tmp_path)
+    elsewhere = tmp_path / "site" / built.name
+    code = textwrap.indent(_fake_extension(elsewhere), " " * 8)
+    out = _run(
+        f"""
+        import sys
+        sys.path.insert(0, {str(root)!r})
+        import exllamav3
+{code}
+        from common.exllamav3_override import use_exllamav3_checkout
+        try:
+            use_exllamav3_checkout({str(root)!r})
+        except RuntimeError as e:
+            print("refused")
+        """
+    )
+    assert out == "refused"
+
+
+def test_extension_loaded_through_a_link_is_the_checkouts(tmp_path):
+    root, built = _built_checkout(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(root)
+    code = textwrap.indent(_fake_extension(link / built.name), " " * 8)
+    out = _run(
+        f"""
+{code}
+        from common.exllamav3_override import use_exllamav3_checkout
+        print(use_exllamav3_checkout({str(root)!r}).name)
+        """
+    )
+    assert out == "exllamav3"

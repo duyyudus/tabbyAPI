@@ -56,15 +56,28 @@ def use_exllamav3_checkout(path: str) -> pathlib.Path:
 
     loaded = sys.modules.get("exllamav3")
     if loaded is not None:
-        loaded_from = pathlib.Path(loaded.__file__).resolve().parent
-        if loaded_from == package:
-            return package
-        raise RuntimeError(f"exllamav3 was already imported from {loaded_from}")
+        # A namespace package (a folder without __init__.py) has no file
+        loaded_file = getattr(loaded, "__file__", None)
+        if loaded_file is None:
+            raise RuntimeError(
+                f"exllamav3 was already imported as a namespace package from "
+                f"{list(getattr(loaded, '__path__', []))}"
+            )
+        loaded_from = pathlib.Path(loaded_file).resolve().parent
+        if loaded_from != package:
+            raise RuntimeError(f"exllamav3 was already imported from {loaded_from}")
 
+    # Checked whether or not the package is loaded yet: a package loaded from the
+    # checkout by other means can still have met the installed extension
     built = _built_extension(str(root))
     loaded_ext = sys.modules.get(EXTENSION)
-    if built and loaded_ext is not None and getattr(loaded_ext, "__file__", None) != built.origin:
-        raise RuntimeError(f"{EXTENSION} was already imported from {loaded_ext.__file__}")
+    if built and loaded_ext is not None:
+        loaded_ext_file = getattr(loaded_ext, "__file__", None)
+        if (
+            loaded_ext_file is None
+            or pathlib.Path(loaded_ext_file).resolve() != pathlib.Path(built.origin).resolve()
+        ):
+            raise RuntimeError(f"{EXTENSION} was already imported from {loaded_ext_file}")
 
     if not any(
         isinstance(finder, _ExllamaV3Finder) and finder.root == str(root)

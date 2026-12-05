@@ -580,7 +580,7 @@ def _validate_complete_calls(text, parser, calls):
         raise ValueError("Unclosed tool call wrapper")
     markers = {
         qwen3_coder: ("<function=", "</function>"),
-        minimax_m2: ("<invoke ", "</invoke>"),
+        minimax_m2: (re.compile(r"<invoke\s"), "</invoke>"),
         deepseek_v4: _DSML_INVOKE,
         deepseek_v41: _DSML_INVOKE,
         muse_glimmer: ("<atem:invoke ", "</atem:invoke>"),
@@ -623,7 +623,7 @@ def _validate_complete_calls(text, parser, calls):
     # Missing/duplicate parameter tags must not silently turn into fewer arguments.
     parameter_tags = {
         qwen3_coder: (r"<parameter=[^>]+>", "</parameter>"),
-        minimax_m2: (r"<parameter [^>]+>", "</parameter>"),
+        minimax_m2: (r"<parameter\s[^>]+>", "</parameter>"),
         deepseek_v4: _DSML_PARAMETER,
         deepseek_v41: _DSML_PARAMETER,
         muse_glimmer: (r"<atem:parameter [^>]+>", "</atem:parameter>"),

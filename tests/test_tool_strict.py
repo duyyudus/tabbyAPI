@@ -507,3 +507,62 @@ class DeepSeekStrictTests(unittest.TestCase):
                 self.assertEqual(len(parse_toolcalls(text, tool_format)), 2)
                 with self.assertRaises(ValueError):
                     parse_toolcalls(text, tool_format, strict=True)
+
+
+# The wrapper around a group of calls (GLM writes each call on its own)
+WRAPPERS = {"glm4_5": ("", ""), "hy3": ("<tool_calls:opensource>", "</tool_calls:opensource>")}
+
+
+class UnmatchedArgumentTests(unittest.TestCase):
+    """
+    A GLM or Hunyuan call with a key and no value (or the reverse) is rejected
+    strictly, but parses leniently with its name, so a malformed call to a tool
+    a forced choice leaves out can be told apart and dropped.
+    """
+
+    CASES = {
+        "glm4_5": (
+            "<tool_call>{name}<arg_key>path</arg_key><arg_value>a</arg_value>{extra}</tool_call>",
+            "<arg_key>content</arg_key>",
+            "<arg_value>orphan</arg_value>",
+        ),
+        "hy3": (
+            "<tool_call:opensource>{name}<tool_sep:opensource><arg_key:opensource>path"
+            "</arg_key:opensource><arg_value:opensource>a</arg_value:opensource>{extra}"
+            "</tool_call:opensource>",
+            "<arg_key:opensource>content</arg_key:opensource>",
+            "<arg_value:opensource>orphan</arg_value:opensource>",
+        ),
+    }
+
+    def test_unmatched_keys_and_values(self):
+        for tool_format, (template, key, value) in self.CASES.items():
+            for extra in (key, value):
+                with self.subTest(tool_format=tool_format, extra=extra):
+                    bad = template.format(name="write", extra=extra)
+                    with self.assertRaises(ValueError):
+                        parse_toolcalls(bad, tool_format, strict=True)
+                    lenient = parse_toolcalls(bad, tool_format)
+                    self.assertEqual([c.function.name for c in lenient], ["write"])
+                    self.assertEqual(json.loads(lenient[0].function.arguments), {"path": "a"})
+
+                    good = template.format(name="read", extra="")
+                    start, end = WRAPPERS[tool_format]
+                    calls = parse_tool_run(start + good + bad + end, tool_format)
+                    self.assertEqual(calls[0].function.name, "read")
+                    self.assertEqual(calls[1].names, ["write"])
+
+
+class MinimaxWhitespaceTests(unittest.TestCase):
+    """The strict check counts MiniMax tags with the whitespace the parser allows."""
+
+    def test_any_whitespace_after_the_tag_name(self):
+        for space in (" ", "\t", "\n", "  "):
+            with self.subTest(space=repr(space)):
+                text = (
+                    f'<minimax:tool_call>\n<invoke{space}name="read">\n'
+                    f'<parameter{space}name="path">a</parameter>\n</invoke>\n</minimax:tool_call>'
+                )
+                calls = parse_toolcalls(text, "minimax_m2", strict=True)
+                self.assertEqual([c.function.name for c in calls], ["read"])
+                self.assertEqual(json.loads(calls[0].function.arguments), {"path": "a"})

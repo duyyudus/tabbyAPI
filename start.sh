@@ -3,9 +3,36 @@
 # Allow a config file as the first argument, alongside the existing --config option.
 if [ "$#" -gt 0 ]; then
     case "$1" in
+        -*) ;;
         *.yml|*.yaml) set -- --config "$@" ;;
     esac
 fi
+
+# A config path relative to the caller's directory must name the same file after
+# the cd below. The shell expands ~ in "--config ~/a.yml" but not in
+# "--config=~/a.yml", so that one is expanded here
+absolute() {
+    case "$1" in
+        ""|/*) printf '%s' "$1" ;;
+        '~'/*) printf '%s/%s' "$HOME" "${1#\~/}" ;;
+        *) printf '%s/%s' "$PWD" "$1" ;;
+    esac
+}
+args=()
+config_next=0
+for arg in "$@"; do
+    if [ "$config_next" -eq 1 ]; then
+        arg="$(absolute "$arg")"
+        config_next=0
+    else
+        case "$arg" in
+            --config) config_next=1 ;;
+            --config=*) arg="--config=$(absolute "${arg#--config=}")" ;;
+        esac
+    fi
+    args+=("$arg")
+done
+set -- "${args[@]}"
 
 cd "$(dirname "$0")" || exit
 

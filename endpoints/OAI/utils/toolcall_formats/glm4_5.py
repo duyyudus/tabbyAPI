@@ -1,6 +1,5 @@
 import re
 import json
-from itertools import zip_longest
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
 from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, coerce_param_value
@@ -66,7 +65,9 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
 
         declared = (param_types or {}).get(func_name, {})
         args: dict[str, any] = {}
-        for key, val in zip_longest(keys, values):
+        # A key without a value, or the reverse, is left out here: strict parsing
+        # rejects the call on the counts, and lenient parsing keeps its name
+        for key, val in zip(keys, values, strict=False):
             args[key] = coerce_param_value(val, declared.get(key))
 
         args_json = json.dumps(args, ensure_ascii=False)

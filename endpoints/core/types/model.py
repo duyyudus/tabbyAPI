@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
-from common.config_models import LoggingConfig
+from common.config_models import ATTN_DEVICE, LoggingConfig
 from common.logger import xlogger
 from common.tabby_config import config
 
@@ -171,7 +171,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
         default_factory=list,
         examples=[[24.0, 20.0]],
     )
-    attn_device: Optional[Union[int, str]] = None
+    attn_device: ATTN_DEVICE = None
     rope_scale: Optional[float] = Field(
         description="Automatically pulled from the model's config if not present",
         default=None,

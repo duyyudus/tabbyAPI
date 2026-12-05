@@ -271,10 +271,13 @@ class ToolAdapter:
             )
         if self.required and not kept:
             raise InvalidModelOutput("The model did not produce the required tool call")
-        if not self.parallel and len(kept) > 1:
-            xlogger.warning(
-                f"Keeping the first of {len(kept)} tool calls, as parallel_tool_calls is false"
+        # A named tool is called once, as in chat completions and the OpenAI API
+        # ("call exactly one specific function"), whatever parallel_tool_calls says
+        if (self.named or not self.parallel) and len(kept) > 1:
+            reason = (
+                f"tool_choice names {self.named}" if self.named else "parallel_tool_calls is false"
             )
+            xlogger.warning(f"Keeping the first of {len(kept)} tool calls, as {reason}")
             kept = kept[:1]
         for call in kept:
             if isinstance(call, UnparsedCall):
@@ -409,7 +412,9 @@ def convert_content(content, vision):
             # Without vision the template gets a note in the image's place, as in chat
             # completions and the Messages API: the client keeps images in its history,
             # so rejecting one would fail every later turn
-            if vision and not part.image_url.startswith(("https://", "http://", "data:image/")):
+            # Schemes are case-insensitive; only the start is lowered (data URLs are long)
+            scheme = part.image_url[:11].lower()
+            if vision and not scheme.startswith(("https://", "http://", "data:image/")):
                 raise ResponseRequestError("Images require HTTP(S) or image data URLs", "input")
             parts.append({"type": "image_url", "image_url": {"url": part.image_url}})
     return parts
@@ -531,8 +536,6 @@ def adapt_request(data, vision=False):
         if fmt.strict:
             schema = normalize_strict(schema, explicit=True)
         schema_validator(schema)
-    if schema is not None and not schema:
-        schema = {"allOf": [{}]}
     if schema is not None and tools.allowed:
         raise ResponseRequestError(
             "Combining structured text and tools is unsupported", "text.format"
@@ -549,12 +552,15 @@ def adapt_request(data, vision=False):
     wanted = LOGPROBS_INCLUDE in data.include
     params["logprobs"] = 1 if wanted else 0
     params["top_logprobs"] = (data.top_logprobs or 0) if wanted else 0
-    # Always parse tool tags, including when none are allowed, to detect violations.
+    # Tool tags are parsed when tools are declared, including when none are allowed, to
+    # detect violations. With no tools the model was told of none, and under a JSON
+    # format the grammar admits a tag only inside a string: a tag is then text
+    parse_tools = bool(tools.tools) and schema is None
     chat = ChatCompletionRequest(
         messages=messages,
         tools=tools.chat_tools,
         n=1,
-        tool_choice="auto",
+        tool_choice="auto" if parse_tools else "none",
         json_schema=schema,
         reasoning_effort=data.reasoning.effort if data.reasoning else None,
         verbosity=data.text.verbosity,

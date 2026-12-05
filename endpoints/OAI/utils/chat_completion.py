@@ -720,7 +720,9 @@ def release_text_constraints(data: ChatCompletionRequest, forced: Optional[bool]
     dropped = [
         name
         for name in ("json_schema", "regex_pattern", "grammar_string")
-        if getattr(data, name) and data.param_source(name) != "forced"
+        # An empty schema ({}) constrains too: to any JSON value
+        if (data.json_schema is not None if name == "json_schema" else getattr(data, name))
+        and data.param_source(name) != "forced"
     ]
     if dropped:
         xlogger.warning(
@@ -1420,7 +1422,7 @@ async def iter_generation_events(
 
     # A JSON answer may be preceded by the blank line models put after their
     # reasoning (the grammar allows it); the client gets the JSON alone
-    strip_content_lead = bool(params.json_schema)
+    strip_content_lead = params.json_schema is not None
 
     # With tool_choice "none" no call may come out. The tag parser is then
     # given no tool tags, so a call the model writes stays text; a channel

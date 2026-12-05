@@ -231,13 +231,19 @@ async def _stream_collector(
     mc = model.container
     full_content = ""
     collected_logprobs = []
-    # The prompt goes out in front of the completion: a stream's first text
+    # The prompt goes out in front of the completion: a stream's first text,
+    # sent once generation is under way (after any prefill progress), so a
+    # request that fails to start (a grammar that doesn't compile) sends none
     echo = prompt if getattr(params, "echo", False) else ""
+    pending_echo = echo if streaming_mode else ""
+
+    async def send_echo():
+        nonlocal pending_echo
+        if pending_echo:
+            await gen_queue.put({"index": task_idx, "delta_content": pending_echo})
+            pending_echo = ""
 
     try:
-        if echo and streaming_mode:
-            await gen_queue.put({"index": task_idx, "delta_content": echo})
-
         new_generation = mc.stream_generate(
             request_id,
             prompt,
@@ -267,6 +273,7 @@ async def _stream_collector(
 
             # Add the output and emit
             if streaming_mode:
+                await send_echo()
                 if len(collected_logprobs):
                     generation["logprob_response"] = ChatCompletionLogprobs(
                         content=collected_logprobs
@@ -286,6 +293,7 @@ async def _stream_collector(
             xlogger.debug(f"{label or request_id}: generation ended without a finish reason")
             if streaming_mode:
                 # The last chunk is already queued; the finish goes out after it
+                await send_echo()
                 await gen_queue.put(aborted_finish(task_idx))
             else:
                 generation.update(aborted_finish(task_idx))

@@ -372,10 +372,12 @@ if __name__ == "__main__":
     try:
         from main import entrypoint
 
-        # Create a config if it doesn't exist
-        # This is not necessary to run TabbyAPI, but is new user proof
-        config_path = pathlib.Path(args.config) if args.config else pathlib.Path("config.yml")
-        if not config_path.exists():
+        # Create a config.yml if it doesn't exist
+        # This is not necessary to run TabbyAPI, but is new user proof. A file named
+        # with --config is the user's own: a missing one is an error (a mistyped path
+        # would otherwise start a server on a fresh sample config)
+        config_path = pathlib.Path("config.yml")
+        if not args.config and not config_path.exists():
             sample_config_path = pathlib.Path("config_sample.yml")
             copyfile(sample_config_path, config_path)
 

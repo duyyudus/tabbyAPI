@@ -1,16 +1,46 @@
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     constr,
     Field,
     PrivateAttr,
     field_validator,
 )
-from typing import List, Literal, Optional, Union
+from typing import Annotated, List, Literal, Optional, Union
 
 
 CACHE_SIZES = Literal["FP16", "Q8", "Q6", "Q4"]
 CACHE_TYPE = Union[CACHE_SIZES, constr(pattern=r"^[2-8]\s*,\s*[2-8]$")]
+
+
+def normalize_attn_device(value):
+    """
+    attn_device as the backend takes it: None, a GPU index or "local". A
+    boolean is refused (pydantic would make true GPU 1), as are negative
+    indexes and other words; a blank value is unset.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError('attn_device must be a GPU index or "local", not a boolean')
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError("attn_device must be a GPU index of 0 or more")
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return None
+        if text.isascii() and text.isdigit():
+            return int(text)
+        if text == "local":
+            return text
+    raise ValueError(f'attn_device must be a GPU index or "local", not {value!r}')
+
+
+ATTN_DEVICE = Annotated[Optional[Union[int, str]], BeforeValidator(normalize_attn_device)]
 
 
 class Metadata(BaseModel):
@@ -345,7 +375,7 @@ class ModelConfig(BaseConfigModel):
             "Used both with and without tensor parallelism."
         ),
     )
-    attn_device: Optional[Union[int, str]] = Field(
+    attn_device: ATTN_DEVICE = Field(
         None,
         description=(
             "Where a layer split puts the attention layers of models whose layers\n"

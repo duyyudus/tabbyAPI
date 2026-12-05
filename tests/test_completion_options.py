@@ -334,6 +334,44 @@ class EchoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("".join(texts), "Once upon a time")
         self.assertEqual(chunks[-1], "[DONE]")
 
+    async def test_streaming_echo_follows_prefill_progress(self):
+        data = CompletionRequest(prompt="Once upon", echo=True, stream=True)
+        progress = {"_prefill_progress": {"total": 3, "cache": 0, "processed": 3, "time_ms": 1}}
+        chunks = await completion_chunks(make_mc([progress, " a"]), "Once upon", data)
+        payloads = [c for c in chunks if c != "[DONE]"]
+        progress_at = next(i for i, c in enumerate(payloads) if "prompt_progress" in c)
+        texts = [
+            (i, c["choices"][0]["text"])
+            for i, c in enumerate(payloads)
+            if c["choices"] and c["choices"][0]["text"]
+        ]
+        self.assertEqual(texts[0][1], "Once upon")
+        self.assertLess(progress_at, texts[0][0])
+        self.assertEqual("".join(t for _, t in texts), "Once upon a")
+
+    async def test_streaming_echo_not_sent_when_generation_fails_to_start(self):
+        from common.errors import GrammarParseError
+
+        mc = make_mc([])
+
+        async def failing(*args, **kwargs):
+            raise GrammarParseError("The JSON schema could not be compiled: boom")
+            yield
+
+        mc.stream_generate = failing
+        data = CompletionRequest(prompt="Once upon", echo=True, stream=True)
+        chunks = await completion_chunks(mc, "Once upon", data)
+        self.assertNotIn("Once upon", json.dumps(chunks))
+        self.assertIn("could not be compiled", json.dumps(chunks))
+
+    async def test_streaming_echo_kept_when_aborted_before_any_token(self):
+        # As the non-streaming response, which carries the prompt alone
+        data = CompletionRequest(prompt="Once upon", echo=True, stream=True)
+        chunks = await completion_chunks(make_mc([], finish=None), "Once upon", data)
+        payloads = [c for c in chunks if c != "[DONE]" and c["choices"]]
+        self.assertEqual(payloads[0]["choices"][0]["text"], "Once upon")
+        self.assertEqual(payloads[-1]["choices"][0]["finish_reason"], "abort")
+
     async def test_whitespace_only_completion(self):
         # All a fill-in-the-middle insertion may be, as in a stream
         data = CompletionRequest(prompt="def f():", suffix="pass")

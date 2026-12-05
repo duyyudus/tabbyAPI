@@ -11,6 +11,7 @@ from pydantic import (
     Field,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 
@@ -298,6 +299,20 @@ class ResponsesRequest(WireModel):
     # The most likely alternatives to give with each token's logprob, when the
     # logprobs are included
     top_logprobs: int | None = Field(default=None, ge=0, le=20)
+
+    @model_validator(mode="before")
+    @classmethod
+    def drop_null_fields(cls, data):
+        """
+        A null field is an omitted one, as in the OpenAI API, where these are
+        nullable: it takes its default. Clients send null for options they leave
+        unset (stream, store, tools, metadata, include...). Top-level only: a null
+        inside an item or an object is a value, and is validated as one.
+        """
+
+        if isinstance(data, dict):
+            return {key: value for key, value in data.items() if value is not None}
+        return data
 
     @field_validator("metadata")
     @classmethod

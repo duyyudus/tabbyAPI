@@ -776,6 +776,19 @@ class AccumulatorTests(unittest.TestCase):
         bomb = PREFIX + base64.urlsafe_b64encode(zlib.compress(b"0" * (64 << 20))).decode()
         self.assertEqual(signature_reasoning(bomb), "")
 
+    def test_cut_or_padded_signatures_carry_nothing(self):
+        text = "a longer piece of reasoning, " * 20
+        packed = base64.urlsafe_b64decode(reasoning_signature(text)[len(PREFIX) :])
+        for name, data in (
+            # Cut inside the checksum, then inside the deflate stream
+            ("checksum", packed[:-2]),
+            ("stream", packed[: len(packed) // 2]),
+            ("trailing bytes", packed + b"junk"),
+        ):
+            with self.subTest(name):
+                signature = PREFIX + base64.urlsafe_b64encode(data).decode()
+                self.assertEqual(signature_reasoning(signature), "")
+
     def test_stop_reasons(self):
         cases = [
             (finish(finish_reason="length", eos_reason="max_new_tokens"), "max_tokens", None),

@@ -70,8 +70,12 @@ _NOT_PUBLIC = tuple(
 )
 
 
-# NAT64's well-known prefix: a gateway translates the low 32 bits to IPv4
-_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# Prefixes a gateway translates to IPv4 from the low 32 bits: NAT64's
+# well-known prefix and SIIT's IPv4-translated addresses (RFC 2765), which
+# Python counts as global
+_TRANSLATED = tuple(
+    ipaddress.ip_network(network) for network in ("64:ff9b::/96", "::ffff:0:0:0/96")
+)
 
 
 def _embedded_ipv4(ip: ipaddress.IPv6Address):
@@ -83,8 +87,8 @@ def _embedded_ipv4(ip: ipaddress.IPv6Address):
         return ip.sixtofour
     if ip.teredo is not None:
         return ip.teredo[1]
-    # IPv4-compatible (::a.b.c.d, deprecated) and NAT64
-    if int(ip) >> 32 == 0 or ip in _NAT64:
+    # IPv4-compatible (::a.b.c.d, deprecated), NAT64 and SIIT
+    if int(ip) >> 32 == 0 or any(ip in network for network in _TRANSLATED):
         return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return None
 
@@ -263,10 +267,18 @@ async def fetch_image_bytes(url: str) -> bytes:
         await resolver.close()
 
 
+# A base64 image data URL: any image subtype (x-icon, vnd.microsoft.icon,
+# svg+xml), parameters before ;base64, any case, and the data wrapped over
+# lines as MIME encoders write it (b64decode drops the line breaks)
+_DATA_URL = re.compile(
+    r"^data:image/[\w.+-]+(?:;[\w.+-]+=[^;,]*)*;base64,(.*)$", re.IGNORECASE | re.DOTALL
+)
+
+
 async def get_image(url: str) -> Image:
-    if url.startswith("data:image"):
+    if url[:11].lower() == "data:image/":
         # Handle base64 image
-        match = re.match(r"^data:image\/[a-zA-Z0-9]+;base64,(.*)$", url)
+        match = _DATA_URL.match(url)
         try:
             bytes_image = base64.b64decode(match.group(1)) if match else None
         except ValueError:

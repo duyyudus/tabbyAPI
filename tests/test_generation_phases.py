@@ -115,7 +115,8 @@ class PhaseSwitchTests(unittest.IsolatedAsyncioTestCase):
         container = PhaseContainer(
             [{"text": "<think>hmm"}, {"text": tool_text()}, {"text": " ok"}, finish()]
         )
-        packets = await run(container)
+        # Tool tags are parsed only with tools declared (as in a request with tools)
+        packets = await run(container, tool_choice="auto")
         self.assertTrue(channel_text(packets, TOOL))
         self.assertEqual(container.phases, [True])
 

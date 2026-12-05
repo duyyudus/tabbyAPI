@@ -33,7 +33,9 @@ def signature_reasoning(signature: str) -> str:
         packed = base64.urlsafe_b64decode(signature[len(PREFIX) :])
         inflater = zlib.decompressobj()
         raw = inflater.decompress(packed, MAX_REASONING_BYTES)
-        if inflater.unconsumed_tail:
+        # Over the limit, cut short before the stream's end (and checksum), or
+        # with bytes after it: not a signature this server made
+        if inflater.unconsumed_tail or not inflater.eof or inflater.unused_data:
             return ""
         return raw.decode("utf-8")
     except (ValueError, zlib.error):

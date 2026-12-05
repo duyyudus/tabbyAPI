@@ -1037,7 +1037,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         container = FakeContainer(
             [{"text": "<think>hmm</think>hello" + tool_text()}, finish(finish_reason="length")]
         )
-        params, _ = adapt_request(ResponsesRequest(input="x"))
+        params, _ = adapt_request(ResponsesRequest(input="x", tools=[FUNCTION]))
         with patch.object(model, "container", container):
             packets = [p async for p in iter_generation_events("id", "prompt", params, False)]
         self.assertEqual([c for c, _ in packets[0]["events"]], [REASONING, CONTENT, TOOL])
@@ -1964,3 +1964,132 @@ class LogprobTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (part["text"], [e["token"] for e in part["logprobs"]]), ("{}", ["{}"])
                 )
+
+
+class AuditMediumTests(unittest.IsolatedAsyncioTestCase):
+    """Responses fixes from the medium-impact audit (full-audit.md, 3.1)."""
+
+    def test_tool_tags_parsed_only_where_a_call_could_be_meant(self):
+        json_text = {"format": {"type": "json_object"}}
+        for options, expected in (
+            ({}, "none"),
+            ({"text": json_text}, "none"),
+            ({"tools": [FUNCTION]}, "auto"),
+            # With tools declared a call under "none" is still caught as a violation
+            ({"tools": [FUNCTION], "tool_choice": "none"}, "auto"),
+            # Under a JSON format a tag can only be inside a string
+            ({"tools": [FUNCTION], "tool_choice": "none", "text": json_text}, "none"),
+        ):
+            with self.subTest(options=options):
+                chat, _ = adapt_request(ResponsesRequest(input="x", **options))
+                self.assertEqual(chat.tool_choice, expected)
+
+    async def run_response(self, data, chunks):
+        params, tools = adapt_request(data)
+        container = FakeContainer(chunks)
+        with patch.object(model, "container", container):
+            return await collect_response(
+                generate_response_events(data, params, tools, "p", None, "id", "test", Disconnect())
+            )
+
+    def output_text(self, result):
+        return "".join(
+            part["text"]
+            for item in result["output"]
+            if item["type"] == "message"
+            for part in item["content"]
+        )
+
+    async def test_tool_tags_in_text_without_tools_stay_text(self):
+        text = "Qwen writes " + tool_text() + " to call a tool."
+        result = await self.run_response(ResponsesRequest(input="x"), [{"text": text}, finish()])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(self.output_text(result), text)
+
+    async def test_tool_tags_inside_a_json_answer_stay_text(self):
+        answer = json.dumps({"example": tool_text()})
+        data = ResponsesRequest(
+            input="x",
+            tools=[FUNCTION],
+            tool_choice="none",
+            text={"format": {"type": "json_object"}},
+        )
+        result = await self.run_response(data, [{"text": answer}, finish()])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(json.loads(self.output_text(result)), {"example": tool_text()})
+
+    async def test_a_call_under_none_still_fails(self):
+        data = ResponsesRequest(input="x", tools=[FUNCTION], tool_choice="none")
+        result = await self.run_response(data, [{"text": tool_text()}, finish()])
+        self.assertEqual(result["status"], "failed")
+
+    def test_null_means_omitted(self):
+        fields = (
+            "stream",
+            "store",
+            "background",
+            "parallel_tool_calls",
+            "tool_choice",
+            "tools",
+            "text",
+            "metadata",
+            "truncation",
+            "include",
+            "client_metadata",
+            "instructions",
+            "temperature",
+        )
+        data = ResponsesRequest.model_validate({"input": "x", **{name: None for name in fields}})
+        default = ResponsesRequest(input="x")
+        for name in fields:
+            with self.subTest(name=name):
+                self.assertEqual(getattr(data, name), getattr(default, name))
+        # A null inside an item is still validated as a value
+        with self.assertRaises(ValidationError):
+            ResponsesRequest.model_validate({"input": [{"role": "user", "content": None}]})
+
+    def test_empty_schema_goes_to_the_backend_as_is(self):
+        # The backend applies {} itself (any JSON value), as for chat completions
+        data = ResponsesRequest(
+            input="x", text={"format": {"type": "json_schema", "name": "any", "schema": {}}}
+        )
+        chat, _ = adapt_request(data)
+        self.assertEqual(chat.json_schema, {})
+
+    def test_named_tool_is_called_once(self):
+        data = ResponsesRequest(
+            input="x", tools=[FUNCTION, EDIT], tool_choice={"type": "function", "name": "read"}
+        )
+        _, tools = adapt_request(data)
+        acc = ResponsesAccumulator(data, tools, "test-model")
+        acc.consume(
+            packet(
+                [(TOOL, tool_text(arguments={"path": "a"}) + tool_text(arguments={"path": "b"}))]
+            )
+        )
+        acc.finish(finish())
+        calls = [
+            (i.name, json.loads(i.arguments))
+            for i in acc.response.output
+            if i.type == "function_call"
+        ]
+        self.assertEqual(calls, [("read", {"path": "a"})])
+
+    def test_image_url_schemes_in_any_case(self):
+        for url in ("HTTPS://a/b.png", "Http://a/b.png", "DATA:image/png;base64,eA=="):
+            with self.subTest(url=url):
+                data = ResponsesRequest(
+                    input=[
+                        {
+                            "role": "user",
+                            "content": [{"type": "input_image", "image_url": url}],
+                        }
+                    ]
+                )
+                chat, _ = adapt_request(data, vision=True)
+                self.assertEqual(chat.messages[0].content[0].image_url.url, url)
+        data = ResponsesRequest(
+            input=[{"role": "user", "content": [{"type": "input_image", "image_url": "ftp://a"}]}]
+        )
+        with self.assertRaises(ResponseRequestError):
+            adapt_request(data, vision=True)

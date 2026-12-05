@@ -44,6 +44,7 @@ from backends.exllamav3.utils import (
 )
 from backends.exllamav3.vision import clear_image_embedding_cache, image_embedding_cache
 from common.concurrency import iterate_in_threadpool
+from common.config_models import normalize_attn_device
 from common.gen_logging import (
     format_settings,
     log_generation_params,
@@ -248,6 +249,28 @@ class JobGroup:
         for job in self.jobs:
             if not job.cancelled:
                 await job.cancel()
+
+
+def layer_split_attn_device(model, attn_device):
+    """
+    The attn_device to load a layer split with: None for a model without
+    attention layers that share K/V pools (it has no effect there). Refuses
+    "local" on an ExLlamaV3 that can only pin them to one GPU, which would
+    otherwise fail deep in the load on torch.device("local").
+    """
+
+    pinned = [m for block in model.modules for m in block if "attn_device" in m.caps]
+    if not pinned:
+        xlogger.info("attn_device only applies to models whose layers share K/V pools; ignored.")
+        return None
+    if attn_device == "local":
+        if not all(hasattr(m, "split_local") for m in pinned):
+            raise ValueError(
+                "attn_device: local needs an ExLlamaV3 with local attention, which the "
+                "installed one lacks. Set a GPU index or leave attn_device unset."
+            )
+        xlogger.info("Keeping each attention layer on its own layer's GPU (attn_device: local).")
+    return attn_device
 
 
 class ExllamaV3Container:
@@ -561,21 +584,9 @@ class ExllamaV3Container:
         use_tp = unwrap(kwargs.get("tensor_parallel"), False)
 
         # Device for the attention layers of models whose layers share K/V pools
-        # (DeepSeek-V4.1): a GPU index, or "local" to keep each one with its layer
-        attn_device = kwargs.get("attn_device")
-        if isinstance(attn_device, str):
-            attn_device = attn_device.strip().lower()
-            if attn_device.isdigit():
-                attn_device = int(attn_device)
-            elif attn_device != "local":
-                raise ValueError(
-                    f'attn_device must be a GPU index or "local", not "{attn_device}".'
-                )
-        self.attn_device = attn_device
-        if attn_device == "local":
-            xlogger.info(
-                "Keeping each attention layer on its own layer's GPU (attn_device: local)."
-            )
+        # (DeepSeek-V4.1): a GPU index, or "local" to keep each one with its layer.
+        # Checked against the model once the split is known (below)
+        self.attn_device = normalize_attn_device(kwargs.get("attn_device"))
 
         # Reserve VRAM per GPU. Read for every split mode
         default_reserve = [96]
@@ -590,6 +601,8 @@ class ExllamaV3Container:
         if gpu_count == 1:
             self.gpu_split_auto = False
             xlogger.info("Disabling GPU split because one GPU is in use.")
+            # Every layer is on the one GPU
+            self.attn_device = None
         else:
             # Set tensor parallel
             if use_tp:
@@ -628,6 +641,9 @@ class ExllamaV3Container:
             elif gpu_split_auto and not self.use_tp:
                 # Otherwise fallback to autosplit settings
                 self.gpu_split_auto = gpu_split_auto
+
+            if self.attn_device is not None and not self.use_tp:
+                self.attn_device = layer_split_attn_device(self.model, self.attn_device)
 
         # A manual split states how much of each GPU to use, and exllamav3 takes
         # either a reserve or a split, so the reserve is dropped for that model
@@ -2550,7 +2566,10 @@ class ExllamaV3Container:
         # Formats made of headed messages have no such tag, and the filters
         # open on the header of the first content message instead
         trigger_token_id = None
-        constrained = params.json_schema or params.regex_pattern or params.grammar_string
+        # An empty schema ({}) is one too: any JSON value
+        constrained = (
+            params.json_schema is not None or params.regex_pattern or params.grammar_string
+        )
         if constrained and channel_parser:
             grammar_handler.gate = MessageGate(
                 message_token=self.tokenizer.single_id("<|message|>"),
@@ -2563,7 +2582,7 @@ class ExllamaV3Container:
             if self.reasoning_end_token:
                 trigger_token_id = self.tokenizer.single_id(self.reasoning_end_token)
 
-        if params.json_schema:
+        if params.json_schema is not None:
             # After a reasoning block the model expects to start on a new line
             grammar_handler.add_json_schema_filter(
                 params.json_schema,
@@ -2631,7 +2650,7 @@ class ExllamaV3Container:
             settings.append(("stop", f"{len(params.stop)} sequences"))
         if params.banned_strings:
             settings.append(("banned_strings", f"{len(params.banned_strings)} strings"))
-        if params.json_schema:
+        if params.json_schema is not None:
             settings.append(("json_schema", True))
         if params.regex_pattern:
             settings.append(("regex_pattern", True))
