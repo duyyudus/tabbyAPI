@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
-from common.config_models import ATTN_DEVICE, LoggingConfig
+from common.config_models import ATTN_DEVICE, NGRAM_DIR, LoggingConfig
 from common.logger import xlogger
 from common.tabby_config import config
 
@@ -210,6 +210,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     warmup: Optional[bool] = None
 
     # Memory and offload
+    ngram_dir: NGRAM_DIR = None
     ngram_ram: Optional[bool] = None
     embed_stream_from_disk: Optional[bool] = None
     cpu_moe_offload_layers: Optional[int] = None

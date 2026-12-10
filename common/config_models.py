@@ -43,6 +43,23 @@ def normalize_attn_device(value):
 ATTN_DEVICE = Annotated[Optional[Union[int, str]], BeforeValidator(normalize_attn_device)]
 
 
+def normalize_ngram_dir(value):
+    """
+    ngram_dir as the backend takes it: None or a non-empty path string.
+    Blank values are treated as unset; non-string values are refused.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    raise ValueError(f"ngram_dir must be a path string, not {value!r}")
+
+
+NGRAM_DIR = Annotated[Optional[str], BeforeValidator(normalize_ngram_dir)]
+
+
 class Metadata(BaseModel):
     """metadata model for config options"""
 
@@ -435,6 +452,16 @@ class ModelConfig(BaseConfigModel):
             "Either a list of layer indices or a string spec of comma-separated\n"
             "ints and inclusive ranges, e.g. '0..6,4..6'. Forward passes traverse\n"
             "the model in this order; repeated layers get individual cache tensors."
+        ),
+    )
+    ngram_dir: NGRAM_DIR = Field(
+        None,
+        description=(
+            "Directory of n-gram / Engram *.safetensors files (or a single\n"
+            ".safetensors file) to load instead of the one in model_dir (default: None).\n"
+            "Supports both single-file tables and multi-shard layouts (e.g. separate\n"
+            "per-layer shards or .shard_N row shards). Only tensors belonging to the\n"
+            "model's n-gram embedding layers are read from this path."
         ),
     )
     ngram_ram: Optional[bool] = Field(

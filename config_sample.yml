@@ -226,6 +226,12 @@ model:
   # original layer order.
   layer_map:
 
+  # Directory of n-gram / Engram *.safetensors files (or a single .safetensors file)
+  # to load instead of the one in model_dir (default: None). Supports both single-file
+  # tables and multi-shard layouts (e.g. separate per-layer shards or .shard_N row shards).
+  # Only tensors belonging to the model's n-gram embedding layers are read from this path.
+  ngram_dir:
+
   # Load a model's n-gram embedding table fully into system RAM (default: False).
   # Only affects PLE models with n-gram embeddings (e.g. Qwen3.8-Flash-Next). By default
   # the table is streamed from disk during inference; loading it into RAM avoids

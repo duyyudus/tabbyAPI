@@ -8,9 +8,9 @@ if [ "$#" -gt 0 ]; then
     esac
 fi
 
-# A config path relative to the caller's directory must name the same file after
+# Paths relative to the caller's directory must name the same targets after
 # the cd below. The shell expands ~ in "--config ~/a.yml" but not in
-# "--config=~/a.yml", so that one is expanded here
+# "--config=~/a.yml", so those are expanded here too.
 absolute() {
     case "$1" in
         ""|/*) printf '%s' "$1" ;;
@@ -19,15 +19,16 @@ absolute() {
     esac
 }
 args=()
-config_next=0
+path_next=0
 for arg in "$@"; do
-    if [ "$config_next" -eq 1 ]; then
+    if [ "$path_next" -eq 1 ]; then
         arg="$(absolute "$arg")"
-        config_next=0
+        path_next=0
     else
         case "$arg" in
-            --config) config_next=1 ;;
+            --config|--ngram-dir) path_next=1 ;;
             --config=*) arg="--config=$(absolute "${arg#--config=}")" ;;
+            --ngram-dir=*) arg="--ngram-dir=$(absolute "${arg#--ngram-dir=}")" ;;
         esac
     fi
     args+=("$arg")

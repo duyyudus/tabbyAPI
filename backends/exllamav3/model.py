@@ -44,7 +44,7 @@ from backends.exllamav3.utils import (
 )
 from backends.exllamav3.vision import clear_image_embedding_cache, image_embedding_cache
 from common.concurrency import iterate_in_threadpool
-from common.config_models import normalize_attn_device
+from common.config_models import normalize_attn_device, normalize_ngram_dir
 from common.gen_logging import (
     format_settings,
     log_generation_params,
@@ -273,6 +273,128 @@ def layer_split_attn_device(model, attn_device):
     return attn_device
 
 
+def apply_ngram_dir(model_config: Any, model: Any, ngram_dir: Optional[str]) -> int:
+    """
+    Point a model's n-gram / Engram embedding layers at safetensors files
+    outside the model directory (a directory of ``*.safetensors`` shards or a
+    single ``.safetensors`` file).
+
+    Only tensors belonging to the model's ``NGramEmbedding`` modules are
+    registered into ``model_config.stc`` (replacing any n-gram table tensors
+    previously indexed from ``model_dir``), so pointing at a directory that
+    also holds other checkpoint shards cannot overwrite quantized weights.
+    """
+
+    ngram_dir = normalize_ngram_dir(ngram_dir)
+    if ngram_dir is None:
+        return 0
+
+    try:
+        from exllamav3.modules.ngram_embedding import NGramEmbedding
+    except ImportError:
+        NGramEmbedding = None
+
+    ngram_modules = [
+        sub
+        for mod in getattr(model, "modules", ())
+        for sub in mod
+        if NGramEmbedding is not None and isinstance(sub, NGramEmbedding)
+    ]
+    if not ngram_modules:
+        xlogger.warning("ngram_dir has no effect on a model without n-gram embedding layers.")
+        return 0
+
+    target = pathlib.Path(ngram_dir).expanduser().resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"ngram_dir path does not exist: {target}")
+    if target.is_file():
+        if target.suffix != ".safetensors":
+            raise ValueError(f"ngram_dir must be a directory or a .safetensors file: {target}")
+        candidate_files = [str(target)]
+    elif target.is_dir():
+        candidate_files = [str(p) for p in sorted(target.glob("*.safetensors")) if not p.is_dir()]
+        if not candidate_files:
+            raise ValueError(f"No *.safetensors files found in ngram_dir: {target}")
+    else:
+        raise ValueError(f"ngram_dir must be a directory or a .safetensors file: {target}")
+
+    prefixes = tuple(f"{m.key}." for m in ngram_modules)
+    aux_keys: set[str] = set()
+    for m in ngram_modules:
+        hash_params = getattr(m, "hash_params", (None,))
+        if (not hash_params or hash_params[0] is None) and "." in m.key:
+            parent = m.key.rsplit(".", 1)[0]
+            aux_keys.update(
+                {
+                    f"{parent}.ngram_heads_offsets",
+                    f"{parent}.ngram_heads_vocab_sizes",
+                    f"{parent}.layer_multipliers",
+                }
+            )
+
+    from exllamav3.loader.safetensors import read_header
+
+    stc = model_config.stc
+    name_fixes = getattr(stc, "tensor_name_fixes", None) or {}
+    matched_files: dict[str, dict] = {}
+    matched_keys: dict[str, str] = {}
+
+    for st_file in candidate_files:
+        header = read_header(st_file, name_fixes)
+        file_matched = False
+        for key in header:
+            if key in ("__metadata__", "_header_offset"):
+                continue
+            if not (key.startswith(prefixes) or key in aux_keys):
+                continue
+            if key in matched_keys:
+                xlogger.warning(
+                    f"Duplicate n-gram tensor {key} in {st_file}; "
+                    f"overriding {matched_keys[key]}."
+                )
+            matched_keys[key] = st_file
+            file_matched = True
+        if file_matched:
+            matched_files[st_file] = header
+
+    missing_modules = [
+        m.key
+        for m in ngram_modules
+        if not any(
+            f"{m.key}.{suffix}" in matched_keys
+            for suffix in ("trellis", "shard_0.trellis", "weight", "shard_0.weight")
+        )
+    ]
+    if missing_modules:
+        raise ValueError(
+            f"ngram_dir {target} is missing n-gram table tensors for: {', '.join(missing_modules)}"
+        )
+
+    stale_keys = [key for key in stc.tensor_file_map if key.startswith(prefixes)]
+    for key in stale_keys:
+        del stc.tensor_file_map[key]
+
+    existing_files = set(stc.tensor_files)
+    for st_file, header in matched_files.items():
+        if st_file not in existing_files:
+            stc.tensor_files.append(st_file)
+            existing_files.add(st_file)
+        stc.handles.setdefault(st_file, None)
+        stc.file_headers[st_file] = header
+
+    for key, st_file in matched_keys.items():
+        stc.tensor_file_map[key] = st_file
+
+    stc.__dict__.pop("_get_tensor_file_map_trie", None)
+    stc.__dict__.pop("_max_key_len", None)
+
+    xlogger.info(
+        f"Using n-gram embeddings from {target} "
+        f"({len(matched_files)} file(s), {len(matched_keys)} tensor(s))."
+    )
+    return len(matched_keys)
+
+
 class ExllamaV3Container:
     """Model container for the ExLlamaV3 backend."""
 
@@ -441,6 +563,10 @@ class ExllamaV3Container:
                     "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers "
                     "or cpu_moe_split_experts."
                 )
+
+        # Load n-gram / Engram embedding tables from an external directory or
+        # .safetensors file when configured. Must run before weights are loaded
+        apply_ngram_dir(self.config, self.model, kwargs.get("ngram_dir"))
 
         # Load an n-gram embedding table (PLE models) fully into system RAM
         # instead of streaming rows from disk per forward. Must be set before
