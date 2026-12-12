@@ -184,6 +184,10 @@ api_tokens.yml
 models/*
 !models/place_your_models_here.txt
 
+# Patch weights
+patch.safetensors
+/tools/**/*.safetensors
+
 # Loras folder
 loras/*
 !loras/place_your_loras_here.txt
