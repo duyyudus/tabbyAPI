@@ -7,7 +7,7 @@ you serve with (pipeline depth, copy-ahead buffer and attention options change m
 nothing else uses the GPUs:
 
     CUDA_DEVICE_ORDER=PCI_BUS_ID EXL3_MOE_HOST_CORES=2 \\
-        venv/bin/python tools/tune_gpu_split.py --config config_ds.yml
+        venv/bin/python tools/tune_gpu_split.py --config config_ds_1017_2.68bpw.yml
 
 Every trial starts the server with a copy of the config that only changes gpu_split,
 cpu_moe_split_experts and the network settings, so the draft model, cache size, chunk size,
