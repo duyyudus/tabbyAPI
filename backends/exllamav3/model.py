@@ -349,8 +349,7 @@ def apply_ngram_dir(model_config: Any, model: Any, ngram_dir: Optional[str]) -> 
                 continue
             if key in matched_keys:
                 xlogger.warning(
-                    f"Duplicate n-gram tensor {key} in {st_file}; "
-                    f"overriding {matched_keys[key]}."
+                    f"Duplicate n-gram tensor {key} in {st_file}; overriding {matched_keys[key]}."
                 )
             matched_keys[key] = st_file
             file_matched = True
@@ -542,6 +541,33 @@ class ExllamaV3Container:
                 raise ValueError("cpu_moe_split_experts is not supported with tensor parallelism.")
             self.config.infer_params.moe_cpu_split = cpu_moe_split_experts
 
+        # MTP shares the target's config. Leave the engine's environment override
+        # and fallback to the target split intact unless a draft value is explicit.
+        draft_args = unwrap(kwargs.get("draft_model"), {})
+        draft_mode = unwrap(draft_args.get("draft_mode"), "model")
+        params = self.config.infer_params
+        draft_split = draft_args.get("draft_cpu_moe_split_experts")
+        if draft_mode == "mtp" and draft_split is not None:
+            if not isinstance(draft_split, int) or isinstance(draft_split, bool) or draft_split < 0:
+                raise ValueError("draft_cpu_moe_split_experts must be a non-negative integer.")
+            if not hasattr(params, "draft_moe_cpu_split"):
+                raise ValueError(
+                    "This ExLlamaV3 build does not support draft_cpu_moe_split_experts."
+                )
+            if draft_split and (params.moe_cpu_offload or kwargs.get("tensor_parallel")):
+                raise ValueError(
+                    "draft_cpu_moe_split_experts is incompatible with cpu_moe_offload_layers "
+                    "and tensor parallelism."
+                )
+            params.draft_moe_cpu_split = draft_split
+            xlogger.info(f"Using draft_cpu_moe_split_experts={draft_split} for MTP.")
+
+        cpu_moe_enabled = (
+            params.moe_cpu_offload
+            or params.moe_cpu_split
+            or (draft_mode == "mtp" and getattr(params, "draft_moe_cpu_split", None))
+        )
+
         # Worker thread count for both CPU MoE modes; None defers to the
         # EXL3_MOE_CPU_THREADS env variable, then half the CPU core count
         cpu_moe_threads = kwargs.get("cpu_moe_threads")
@@ -556,12 +582,12 @@ class ExllamaV3Container:
         if cpu_moe_pinned_arena is not None:
             self.config.infer_params.moe_cpu_pinned_arena = cpu_moe_pinned_arena
         if getattr(self.config.infer_params, "moe_cpu_pinned_arena", False):
-            if self.config.infer_params.moe_cpu_offload or self.config.infer_params.moe_cpu_split:
+            if cpu_moe_enabled:
                 xlogger.info("Using a pinned expert arena for CPU MoE (cpu_moe_pinned_arena).")
             elif cpu_moe_pinned_arena:
                 xlogger.warning(
                     "cpu_moe_pinned_arena has no effect without cpu_moe_offload_layers "
-                    "or cpu_moe_split_experts."
+                    "or a CPU expert split."
                 )
 
         # Load n-gram / Engram embedding tables from an external directory or
@@ -605,8 +631,6 @@ class ExllamaV3Container:
                 )
 
         # Prepare the draft model config if necessary
-        draft_args = unwrap(kwargs.get("draft_model"), {})
-        draft_mode = unwrap(draft_args.get("draft_mode"), "model")
         if draft_mode not in {"model", "disabled", "mtp", "ngram"}:
             raise ValueError(f"Unknown exllamav3 draft mode: {draft_mode}")
         draft_model_name = draft_args.get("draft_model_name")
@@ -1098,7 +1122,7 @@ class ExllamaV3Container:
         # runs; keep torch's own thread pool within them (restored on unload).
         # Last, once nothing above can fail: a container whose create() raises is
         # never unloaded, so a cap set earlier would outlive it
-        if self.config.infer_params.moe_cpu_offload or self.config.infer_params.moe_cpu_split:
+        if cpu_moe_enabled:
             self.host_torch_threads = cap_host_torch_threads()
 
         return self

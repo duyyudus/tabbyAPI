@@ -106,6 +106,7 @@ class DraftModelLoadRequest(_WarnOnUnknownFields):
     # Config arguments
     draft_mode: Optional[Literal["model", "disabled", "mtp", "ngram"]] = None
     draft_cache_mode: Optional[str] = None
+    draft_cpu_moe_split_experts: Optional[int] = Field(default=None, ge=0)
     draft_num_tokens: Optional[int] = None
     dynamic_draft: Optional[bool] = None
     draft_confidence: Optional[float] = Field(

@@ -361,6 +361,7 @@ LOAD_OPTION_GROUPS = [
             "draft_model_name",
             "draft_cache_mode",
             "draft_gpu_split",
+            "draft_cpu_moe_split_experts",
             "draft_num_tokens",
             "dynamic_draft",
             "draft_confidence",

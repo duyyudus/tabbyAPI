@@ -839,6 +839,15 @@ class DraftModelConfig(BaseConfigModel):
             "(e.g. Gemma4 assistant drafters), which follow the target's split."
         ),
     )
+    draft_cpu_moe_split_experts: Optional[int] = Field(
+        None,
+        ge=0,
+        description=(
+            "CPU experts per MTP layer (draft_mode: mtp). Zero disables the draft split.\n"
+            "Leave blank to use EXL3_DRAFT_MOE_CPU_SPLIT if set, otherwise inherit\n"
+            "model.cpu_moe_split_experts. Requires a fork with MTP split support."
+        ),
+    )
     draft_num_tokens: Optional[int] = Field(
         None,
         description=("Number of tokens to draft per iteration (default: draft model default)"),
