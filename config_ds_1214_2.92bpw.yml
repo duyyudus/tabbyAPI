@@ -474,8 +474,9 @@ draft_model:
   # CPU experts per MTP layer (draft_mode: mtp). Zero disables the draft split.
   # Leave blank to use EXL3_DRAFT_MOE_CPU_SPLIT if set, otherwise inherit
   # model.cpu_moe_split_experts. Requires a fork with MTP split support.
-  # Try 96 for faster drafting if GPU 0 has about 900 MiB to spare.
-  draft_cpu_moe_split_experts:
+  # On this 1214 setup, 96 speeds up drafting and uses about 900 MiB more on GPU 0
+  # than 115. Set 115 to restore the previous split.
+  draft_cpu_moe_split_experts: 96
 
   # Number of tokens to draft per iteration (default: draft model default)
   draft_num_tokens:
