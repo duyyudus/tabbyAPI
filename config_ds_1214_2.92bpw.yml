@@ -241,6 +241,10 @@ model:
   # Requires the local ExLlamaV3 fork with ngram_scale_ram support.
   ngram_scale_ram: true
 
+  # Experimental. Queue layer 1 weight reads one chunk early during pipelined text prefill.
+  # Results varied with disk cache and swap pressure. See the 1214 optimization log.
+  ngram_prefetch_ahead: false
+
   # Stream token embeddings from disk on demand (default: False).
   # Rows of the token embedding table are read per forward pass instead of holding the
   # whole table in system RAM. Saves memory on models with large vocabularies at the cost

@@ -46,18 +46,20 @@ def write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, list[int
 
 
 class TestNgramDirConfigAndCli:
-    def test_scale_ram_is_opt_in(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("name", ["ngram_scale_ram", "ngram_prefetch_ahead"])
+    def test_ngram_optimization_is_opt_in(self, tmp_path, monkeypatch, name):
         monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("TABBY_MODEL_NGRAM_SCALE_RAM", raising=False)
-        assert ModelConfig().ngram_scale_ram is False
+        monkeypatch.delenv(f"TABBY_MODEL_{name.upper()}", raising=False)
+        monkeypatch.delenv("TABBY_MODEL_NGRAM_RAM", raising=False)
+        assert getattr(ModelConfig(), name) is False
         config = tmp_path / "config.yml"
-        config.write_text("model:\n  ngram_scale_ram: true\n", encoding="utf-8")
+        config.write_text(f"model:\n  {name}: true\n", encoding="utf-8")
         parser = init_argparser()
         tc = TabbyConfig()
         tc.load(convert_args_to_dict(parser.parse_args(["--config", str(config)]), parser))
-        assert tc.model.ngram_scale_ram is True
+        assert getattr(tc.model, name) is True
         assert tc.model.ngram_ram is False
-        assert ModelLoadRequest(model_name="m", ngram_scale_ram=True).ngram_scale_ram is True
+        assert getattr(ModelLoadRequest(model_name="m", **{name: True}), name) is True
 
     def test_normalization_and_validation(self):
         for value, expected in (
@@ -127,6 +129,7 @@ class TestNgramDirConfigAndCli:
         assert fields["ngram_dir"].type == "string"
         assert fields["ngram_dir"].default is None
         assert fields["ngram_scale_ram"].default is False
+        assert fields["ngram_prefetch_ahead"].default is False
 
 
 class TestApplyNgramDir:
@@ -154,6 +157,30 @@ class TestApplyNgramDir:
             apply_ngram_ram(params, full=False, scales=True, tensor_parallel=True)
         apply_ngram_ram(params, full=True, scales=True, tensor_parallel=False)
         assert params.ngram_stream_from_disk is False
+
+    def test_lookahead_compatibility(self):
+        from backends.exllamav3.model import apply_ngram_lookahead
+
+        params = SimpleNamespace(ngram_stream_from_disk=True)
+        apply_ngram_lookahead(params, enabled=False, tensor_parallel=False)
+        with pytest.raises(ValueError, match="ExLlamaV3 lookahead support"):
+            apply_ngram_lookahead(params, enabled=True, tensor_parallel=False)
+        params.ngram_prefetch_ahead = False
+        apply_ngram_lookahead(params, enabled=True, tensor_parallel=False)
+        assert params.ngram_prefetch_ahead is True
+
+    @pytest.mark.parametrize("mode", ["ram", "locked", "tp"])
+    def test_lookahead_ignored_without_disk_pipeline(self, mode, monkeypatch):
+        from unittest.mock import Mock
+
+        from backends.exllamav3 import model
+
+        params = SimpleNamespace(ngram_stream_from_disk=mode != "ram", ngram_lock=mode == "locked")
+        warn = Mock()
+        monkeypatch.setattr(model.xlogger, "warning", warn)
+        model.apply_ngram_lookahead(params, enabled=True, tensor_parallel=mode == "tp")
+        assert not hasattr(params, "ngram_prefetch_ahead")
+        warn.assert_called_once()
 
     @pytest.mark.parametrize("scales", [False, True])
     def test_scale_storage_and_row_values(self, tmp_path, scales):

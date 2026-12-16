@@ -288,6 +288,24 @@ def apply_ngram_ram(params: Any, *, full: bool, scales: bool, tensor_parallel: b
         xlogger.info("Loading n-gram scales into system RAM (ngram_scale_ram).")
 
 
+def apply_ngram_lookahead(params: Any, *, enabled: bool, tensor_parallel: bool) -> None:
+    if not enabled:
+        return
+    if (
+        tensor_parallel
+        or not getattr(params, "ngram_stream_from_disk", True)
+        or getattr(params, "ngram_lock", False)
+    ):
+        xlogger.warning(
+            "Ignoring ngram_prefetch_ahead because it requires disk-backed weights "
+            "and a layer-split prefill pipeline."
+        )
+        return
+    if not hasattr(params, "ngram_prefetch_ahead"):
+        raise ValueError("ngram_prefetch_ahead requires ExLlamaV3 lookahead support.")
+    params.ngram_prefetch_ahead = True
+
+
 def apply_ngram_dir(model_config: Any, model: Any, ngram_dir: Optional[str]) -> int:
     """
     Point a model's n-gram / Engram embedding layers at safetensors files
@@ -613,6 +631,11 @@ class ExllamaV3Container:
             self.config.infer_params,
             full=unwrap(kwargs.get("ngram_ram"), False),
             scales=unwrap(kwargs.get("ngram_scale_ram"), False),
+            tensor_parallel=unwrap(kwargs.get("tensor_parallel"), False),
+        )
+        apply_ngram_lookahead(
+            self.config.infer_params,
+            enabled=unwrap(kwargs.get("ngram_prefetch_ahead"), False),
             tensor_parallel=unwrap(kwargs.get("tensor_parallel"), False),
         )
 

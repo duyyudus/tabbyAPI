@@ -482,6 +482,14 @@ class ModelConfig(BaseConfigModel):
             "Redundant with ngram_ram. Unsupported with tensor parallelism."
         ),
     )
+    ngram_prefetch_ahead: Optional[bool] = Field(
+        False,
+        description=(
+            "Prefetch the first disk-backed n-gram layer one chunk ahead during "
+            "pipelined text prefill with one active job or priority prefill. Requires ExLlamaV3 "
+            "lookahead support. Ignored with tensor parallelism or RAM-resident weights."
+        ),
+    )
     embed_stream_from_disk: Optional[bool] = Field(
         False,
         description=(

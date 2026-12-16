@@ -321,6 +321,7 @@ LOAD_OPTION_GROUPS = [
             "ngram_dir",
             "ngram_ram",
             "ngram_scale_ram",
+            "ngram_prefetch_ahead",
             "embed_stream_from_disk",
         ],
     ),
