@@ -14,6 +14,21 @@ CACHE_SIZES = Literal["FP16", "Q8", "Q6", "Q4"]
 CACHE_TYPE = Union[CACHE_SIZES, constr(pattern=r"^[2-8]\s*,\s*[2-8]$")]
 
 
+def validate_cpu_moe_slots(value) -> Optional[int]:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+        if value.isdecimal():
+            return int(value)
+    if value is not None and type(value) is not int:
+        raise ValueError("CPU MoE slot count must be an integer from 1 to 8")
+    return value
+
+
+CPU_MOE_SLOTS = Annotated[Optional[int], Field(ge=1, le=8), BeforeValidator(validate_cpu_moe_slots)]
+
+
 def normalize_attn_device(value):
     """
     attn_device as the backend takes it: None, a GPU index or "local". A
@@ -432,6 +447,14 @@ class ModelConfig(BaseConfigModel):
             "When unset, defers to the EXL3_MOE_CPU_THREADS environment\n"
             "variable, then half the CPU core count."
         ),
+    )
+    cpu_moe_prefill_slots: CPU_MOE_SLOTS = Field(
+        None,
+        description="CPU MoE prefill slots (1–8). Defaults to EXL3_MOE_CPU_SLOTS or 4.",
+    )
+    cpu_moe_decode_slots: CPU_MOE_SLOTS = Field(
+        None,
+        description="CPU MoE decode slots (1–8). Defaults to EXL3_MOE_CPU_SLOTS or 4.",
     )
     cpu_moe_pinned_arena: Optional[bool] = Field(
         None,

@@ -317,6 +317,8 @@ LOAD_OPTION_GROUPS = [
             "cpu_moe_offload_layers",
             "cpu_moe_split_experts",
             "cpu_moe_threads",
+            "cpu_moe_prefill_slots",
+            "cpu_moe_decode_slots",
             "cpu_moe_pinned_arena",
             "ngram_dir",
             "ngram_ram",

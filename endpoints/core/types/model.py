@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
-from common.config_models import ATTN_DEVICE, NGRAM_DIR, LoggingConfig
+from common.config_models import ATTN_DEVICE, CPU_MOE_SLOTS, NGRAM_DIR, LoggingConfig
 from common.logger import xlogger
 from common.tabby_config import config
 
@@ -219,6 +219,8 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     cpu_moe_offload_layers: Optional[int] = None
     cpu_moe_split_experts: Optional[int] = None
     cpu_moe_threads: Optional[int] = None
+    cpu_moe_prefill_slots: CPU_MOE_SLOTS = None
+    cpu_moe_decode_slots: CPU_MOE_SLOTS = None
     cpu_moe_pinned_arena: Optional[bool] = None
     layer_map: Optional[Union[List[int], str]] = None
 

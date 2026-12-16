@@ -215,6 +215,11 @@ model:
   # defers to the EXL3_MOE_CPU_THREADS environment variable, then half the CPU core count.
   cpu_moe_threads: 14
 
+  # Optional CPU MoE slot counts (1–8). Blank inherits EXL3_MOE_CPU_SLOTS (default 4).
+  # Try 8/4 for prefill/decode on workloads with warm Engram rows.
+  cpu_moe_prefill_slots:
+  cpu_moe_decode_slots:
+
   # Keep the CPU MoE worker's expert weights in shared, page-locked memory (default: None).
   # Streamed prefill then copies experts straight from it to the GPU, and cpu_moe_split_experts
   # can promote frequently used experts into spare VRAM slots on the fly. Costs about 0.2 s per

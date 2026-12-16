@@ -95,3 +95,33 @@ def test_config_and_request_schema():
     fields = {f.name: f for group in get_load_option_schema().groups for f in group.fields}
     option = fields["draft_cpu_moe_split_experts"]
     assert option.type == "int" and option.default is None and option.min == 0
+
+
+def test_phase_slots_reach_shared_mtp_config(load_mtp, monkeypatch):
+    params, load = load_mtp
+    logger = Mock()
+    monkeypatch.setattr(backend, "xlogger", logger)
+    with pytest.raises(ValueError, match="does not support cpu_moe_prefill_slots"):
+        load({"draft_mode": "mtp"}, cpu_moe_prefill_slots=8)
+    params.moe_cpu_prefill_slots = None
+    params.moe_cpu_decode_slots = None
+    with pytest.raises(ReachedMTP):
+        load(
+            {"draft_mode": "mtp", "draft_cpu_moe_split_experts": 96},
+            cpu_moe_prefill_slots=8,
+            cpu_moe_decode_slots=4,
+        )
+    assert (params.moe_cpu_prefill_slots, params.moe_cpu_decode_slots) == (8, 4)
+    logger.info.assert_any_call(
+        "Using CPU MoE slot overrides (cpu_moe_prefill_slots=8, cpu_moe_decode_slots=4)."
+    )
+
+
+def test_slot_override_warns_without_cpu_moe(load_mtp, monkeypatch):
+    params, load = load_mtp
+    params.moe_cpu_decode_slots = None
+    logger = Mock()
+    monkeypatch.setattr(backend, "xlogger", logger)
+    with pytest.raises(ReachedMTP):
+        load({"draft_mode": "mtp"}, cpu_moe_decode_slots=4)
+    assert any("cpu_moe_decode_slots=4" in call.args[0] for call in logger.warning.call_args_list)

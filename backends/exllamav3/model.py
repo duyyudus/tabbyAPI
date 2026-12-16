@@ -607,6 +607,26 @@ class ExllamaV3Container:
         if cpu_moe_threads is not None:
             self.config.infer_params.moe_cpu_threads = cpu_moe_threads
 
+        slot_overrides = []
+        for phase in ("prefill", "decode"):
+            option = f"cpu_moe_{phase}_slots"
+            slots = kwargs.get(option)
+            if slots is not None:
+                attribute = f"moe_cpu_{phase}_slots"
+                if not hasattr(params, attribute):
+                    raise ValueError(f"Installed ExLlamaV3 does not support {option}.")
+                setattr(params, attribute, slots)
+                slot_overrides.append(f"{option}={slots}")
+        if slot_overrides:
+            settings = ", ".join(slot_overrides)
+            if cpu_moe_enabled:
+                xlogger.info(f"Using CPU MoE slot overrides ({settings}).")
+            else:
+                xlogger.warning(
+                    f"CPU MoE slot overrides ({settings}) have no effect without "
+                    "cpu_moe_offload_layers or a CPU expert split."
+                )
+
         # Experimental: back the CPU MoE worker's expert arena with shared,
         # page-locked memory, so streamed prefill DMAs experts straight from
         # it and the expert split can promote experts into spare VRAM slots.
