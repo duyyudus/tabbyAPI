@@ -320,6 +320,7 @@ LOAD_OPTION_GROUPS = [
             "cpu_moe_pinned_arena",
             "ngram_dir",
             "ngram_ram",
+            "ngram_scale_ram",
             "embed_stream_from_disk",
         ],
     ),

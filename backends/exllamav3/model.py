@@ -273,6 +273,21 @@ def layer_split_attn_device(model, attn_device):
     return attn_device
 
 
+def apply_ngram_ram(params: Any, *, full: bool, scales: bool, tensor_parallel: bool) -> None:
+    if full:
+        params.ngram_stream_from_disk = False
+        xlogger.info("Loading n-gram embeddings into system RAM (ngram_ram).")
+    elif scales:
+        if tensor_parallel:
+            raise ValueError("ngram_scale_ram is unsupported with tensor parallelism.")
+        if not hasattr(params, "ngram_scale_ram"):
+            raise ValueError(
+                "ngram_scale_ram requires an ExLlamaV3 build with separate scale table support."
+            )
+        params.ngram_scale_ram = True
+        xlogger.info("Loading n-gram scales into system RAM (ngram_scale_ram).")
+
+
 def apply_ngram_dir(model_config: Any, model: Any, ngram_dir: Optional[str]) -> int:
     """
     Point a model's n-gram / Engram embedding layers at safetensors files
@@ -594,12 +609,12 @@ class ExllamaV3Container:
         # .safetensors file when configured. Must run before weights are loaded
         apply_ngram_dir(self.config, self.model, kwargs.get("ngram_dir"))
 
-        # Load an n-gram embedding table (PLE models) fully into system RAM
-        # instead of streaming rows from disk per forward. Must be set before
-        # the model weights are loaded
-        if unwrap(kwargs.get("ngram_ram"), False):
-            self.config.infer_params.ngram_stream_from_disk = False
-            xlogger.info("Loading n-gram embeddings into system RAM (ngram_ram).")
+        apply_ngram_ram(
+            self.config.infer_params,
+            full=unwrap(kwargs.get("ngram_ram"), False),
+            scales=unwrap(kwargs.get("ngram_scale_ram"), False),
+            tensor_parallel=unwrap(kwargs.get("tensor_parallel"), False),
+        )
 
         # Stream token embedding rows from disk per forward instead of holding
         # the table in system RAM. Must be set before the weights are loaded

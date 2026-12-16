@@ -238,6 +238,10 @@ model:
   # per-token disk reads at the cost of tens of GB of system memory.
   ngram_ram: false
 
+  # Keep separate Engram scale tables in system RAM while streaming weight rows from disk.
+  # Requires ExLlamaV3 support for ngram_scale_ram. Leave off for tensor parallelism.
+  ngram_scale_ram: false
+
   # Stream token embeddings from disk on demand (default: False).
   # Rows of the token embedding table are read per forward pass instead of holding the
   # whole table in system RAM. Saves memory on models with large vocabularies at the cost

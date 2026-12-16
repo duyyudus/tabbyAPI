@@ -46,6 +46,19 @@ def write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, list[int
 
 
 class TestNgramDirConfigAndCli:
+    def test_scale_ram_is_opt_in(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("TABBY_MODEL_NGRAM_SCALE_RAM", raising=False)
+        assert ModelConfig().ngram_scale_ram is False
+        config = tmp_path / "config.yml"
+        config.write_text("model:\n  ngram_scale_ram: true\n", encoding="utf-8")
+        parser = init_argparser()
+        tc = TabbyConfig()
+        tc.load(convert_args_to_dict(parser.parse_args(["--config", str(config)]), parser))
+        assert tc.model.ngram_scale_ram is True
+        assert tc.model.ngram_ram is False
+        assert ModelLoadRequest(model_name="m", ngram_scale_ram=True).ngram_scale_ram is True
+
     def test_normalization_and_validation(self):
         for value, expected in (
             (None, None),
@@ -113,6 +126,7 @@ class TestNgramDirConfigAndCli:
         assert "ngram_dir" in fields
         assert fields["ngram_dir"].type == "string"
         assert fields["ngram_dir"].default is None
+        assert fields["ngram_scale_ram"].default is False
 
 
 class TestApplyNgramDir:
@@ -127,6 +141,52 @@ class TestApplyNgramDir:
         self.SafetensorsCollection = SafetensorsCollection
         self.NGramEmbedding = NGramEmbedding
         self.apply_ngram_dir = apply_ngram_dir
+
+    def test_scale_ram_compatibility(self):
+        from backends.exllamav3.model import apply_ngram_ram
+
+        params = SimpleNamespace(ngram_stream_from_disk=True)
+        apply_ngram_ram(params, full=False, scales=False, tensor_parallel=False)
+        assert params.ngram_stream_from_disk is True
+        with pytest.raises(ValueError, match="ExLlamaV3"):
+            apply_ngram_ram(params, full=False, scales=True, tensor_parallel=False)
+        with pytest.raises(ValueError, match="tensor parallelism"):
+            apply_ngram_ram(params, full=False, scales=True, tensor_parallel=True)
+        apply_ngram_ram(params, full=True, scales=True, tensor_parallel=False)
+        assert params.ngram_stream_from_disk is False
+
+    @pytest.mark.parametrize("scales", [False, True])
+    def test_scale_storage_and_row_values(self, tmp_path, scales):
+        from exllamav3.model.config import InferParams
+
+        from backends.exllamav3.model import apply_ngram_ram
+
+        params = InferParams()
+        if not hasattr(params, "ngram_scale_ram"):
+            pytest.skip("ExLlamaV3 build lacks separate scale table support")
+        params.ngram_lock = False
+        params.ngram_stream_from_disk = True
+        apply_ngram_ram(params, full=False, scales=scales, tensor_parallel=False)
+        assert params.ngram_stream_from_disk is True
+        write_safetensors(
+            tmp_path / "model.safetensors",
+            {
+                "layers.1.engram.embed.weight": ("F8_E4M3", [4, 8], b"\x38" * 32),
+                "layers.1.engram.embed.scale": ("F8_E8M0", [4, 1], bytes(range(124, 128))),
+            },
+        )
+        stc = self.SafetensorsCollection(str(tmp_path))
+        _, layer, _ = self._make_dsv41_modules(SimpleNamespace(stc=stc, infer_params=params))
+        layer.stream_from_disk = None
+        try:
+            layer.load("cpu")
+            assert layer.table.on_disk is True
+            assert layer.scale.on_disk is not scales
+            if scales:
+                assert layer.scale.stores[0].flatten().tolist() == list(range(124, 128))
+        finally:
+            layer.unload()
+            stc.close()
 
     def _make_dsv41_modules(self, cfg):
         # Tiny 2-layer Engram model mirroring DeepSeek-V4.1's layers 1 & 14

@@ -213,6 +213,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     # Memory and offload
     ngram_dir: NGRAM_DIR = None
     ngram_ram: Optional[bool] = None
+    ngram_scale_ram: Optional[bool] = None
     embed_stream_from_disk: Optional[bool] = None
     cpu_moe_offload_layers: Optional[int] = None
     cpu_moe_split_experts: Optional[int] = None

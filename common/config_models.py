@@ -474,6 +474,14 @@ class ModelConfig(BaseConfigModel):
             "reads at the cost of tens of GB of system memory."
         ),
     )
+    ngram_scale_ram: Optional[bool] = Field(
+        False,
+        description=(
+            "Keep separate n-gram scale tables in system RAM while streaming weight rows "
+            "from disk. Requires an ExLlamaV3 build with ngram_scale_ram support. "
+            "Redundant with ngram_ram. Unsupported with tensor parallelism."
+        ),
+    )
     embed_stream_from_disk: Optional[bool] = Field(
         False,
         description=(
