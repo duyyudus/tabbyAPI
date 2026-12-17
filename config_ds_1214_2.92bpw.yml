@@ -187,7 +187,8 @@ model:
   # Used both with and without tensor parallelism.
   # Layout for attn_device: local (below), for the 2.92bpw 1214 model. It is larger than
   # the 2.68bpw 1017 model (config_ds_1017_2.68bpw.yml: [70,24,24,22,24] with 88 CPU
-  # experts), so it keeps 115 experts per layer on the CPU (cpu_moe_split_experts below).
+  # experts), so it uses the per-layer cpu_moe_split_experts layout below (4,230 main CPU
+  # experts across 40 layers, moving L17 from GPU 0 to GPU 1 with zero extra KV replicas).
   gpu_split: [70,24,24,26,26]
 
   # Where a layer split puts the attention layers of models whose layers share K/V pools,
@@ -204,11 +205,15 @@ model:
   cpu_moe_offload_layers:
 
   # Number of routed experts per MoE layer to offload to CPU inference (default: 0).
+  # Accepts a single integer, a per-layer list, or a range spec ("a-b:count,...").
   # Unlike cpu_moe_offload_layers, this splits every MoE layer instead of offloading whole
   # layers: the coldest experts are kept in system RAM and computed on the CPU, overlapping
   # each layer's own GPU compute, with dynamic placement keeping hot experts in VRAM.
   # Mutually exclusive with cpu_moe_offload_layers; not supported with tensor parallelism.
-  cpu_moe_split_experts: 115
+  # Per-layer 1214 layout moves L17 from GPU 0 to GPU 1 (zero extra KV replicas) and
+  # reclaims unused 524K headroom on GPUs 0, 1, 3 and 4 (4,230 CPU experts vs. 4,600
+  # uniform 115), leaving >= 935 MiB free on every GPU at 524,288 context.
+  cpu_moe_split_experts: "0-16:98,17-23:142,24-29:115,30-34:78,35-39:98"
 
   # Worker thread count for CPU MoE inference (default: None).
   # Applies to both cpu_moe_offload_layers and cpu_moe_split_experts. When unset,
@@ -484,12 +489,13 @@ draft_model:
   # (e.g. Gemma4 assistant drafters), which follow the target's split.
   draft_gpu_split: []
 
-  # CPU experts per MTP layer (draft_mode: mtp). Zero disables the draft split.
+  # CPU experts per MTP layer (draft_mode: mtp). Accepts a single integer, a per-layer
+  # list, or a spec ("0:56,1:80,2:96"). Zero disables the draft split.
   # Leave blank to use EXL3_DRAFT_MOE_CPU_SPLIT if set, otherwise inherit
   # model.cpu_moe_split_experts. Requires a fork with MTP split support.
-  # On this 1214 setup, 96 speeds up drafting and uses about 900 MiB more on GPU 0
-  # than 115. Set 115 to restore the previous split.
-  draft_cpu_moe_split_experts: 96
+  # Non-zero-sum split expands GPU slots on mtp.0 (72) and mtp.1 (48) without shrinking
+  # mtp.2 (32), using VRAM freed on GPU 0 by moving L17 to GPU 1. Set 96 or 115 to restore.
+  draft_cpu_moe_split_experts: "0:56,1:80,2:96"
 
   # Number of tokens to draft per iteration (default: draft model default)
   draft_num_tokens:
