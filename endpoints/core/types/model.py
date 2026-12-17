@@ -6,7 +6,6 @@ from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
 from common.config_models import (
-    ATTN_DEVICE,
     CPU_MOE_SLOTS,
     CPU_MOE_SPLIT,
     NGRAM_DIR,
@@ -178,7 +177,6 @@ class ModelLoadRequest(_WarnOnUnknownFields):
         default_factory=list,
         examples=[[24.0, 20.0]],
     )
-    attn_device: ATTN_DEVICE = None
     rope_scale: Optional[float] = Field(
         description="Automatically pulled from the model's config if not present",
         default=None,

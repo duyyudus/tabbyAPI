@@ -1162,13 +1162,13 @@ def lower_budget(split: list, k: int, cut, gpus: list[dict]):
     if split[k] <= 0:
         raise TuneError(
             f"GPU {k} ran out of memory but holds no layers (budget {split[k]}): something else is "
-            "placed on it, such as draft_gpu_split, attn_device or the copy-ahead buffer "
+            "placed on it, such as draft_gpu_split or the copy-ahead buffer "
             "(EXL3_MOE_STREAM_AHEAD_MB)")
     budget = min(split[k], g_size(gpus[k]))
     if budget <= 1:
         raise TuneError(
             f"GPU {k} still runs short with a budget of {split[k]} GiB, so lowering it will not "
-            "help: check what else is placed on it (draft_gpu_split, attn_device, "
+            "help: check what else is placed on it (draft_gpu_split, "
             "EXL3_MOE_STREAM_AHEAD_MB), or leave it out with a 0 budget (--split)")
     split[k] = as_budget(max(1, budget - cut))
 

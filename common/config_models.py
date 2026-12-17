@@ -135,35 +135,6 @@ CPU_MOE_SPLIT = Annotated[
 ]
 
 
-def normalize_attn_device(value):
-    """
-    attn_device as the backend takes it: None, a GPU index or "local". A
-    boolean is refused (pydantic would make true GPU 1), as are negative
-    indexes and other words; a blank value is unset.
-    """
-
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError('attn_device must be a GPU index or "local", not a boolean')
-    if isinstance(value, int):
-        if value < 0:
-            raise ValueError("attn_device must be a GPU index of 0 or more")
-        return value
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if not text:
-            return None
-        if text.isascii() and text.isdigit():
-            return int(text)
-        if text == "local":
-            return text
-    raise ValueError(f'attn_device must be a GPU index or "local", not {value!r}')
-
-
-ATTN_DEVICE = Annotated[Optional[Union[int, str]], BeforeValidator(normalize_attn_device)]
-
-
 def normalize_ngram_dir(value):
     """
     ngram_dir as the backend takes it: None or a non-empty path string.
@@ -512,17 +483,6 @@ class ModelConfig(BaseConfigModel):
         description=(
             "Array of VRAM sizes to split between GPUs, in GB (default: []).\n"
             "Used both with and without tensor parallelism."
-        ),
-    )
-    attn_device: ATTN_DEVICE = Field(
-        None,
-        description=(
-            "Where a layer split puts the attention layers of models whose layers\n"
-            "share K/V pools, such as DeepSeek-V4.1 (default: None, the first GPU of\n"
-            "the split). A GPU index pins them to that GPU. local keeps each\n"
-            "attention layer on its own layer's GPU and copies the shared pools to\n"
-            "the GPUs that read them: faster multi-GPU prefill, but more VRAM on\n"
-            "those GPUs. No effect on other models, one GPU or tensor parallelism."
         ),
     )
     cpu_moe_offload_layers: Optional[int] = Field(

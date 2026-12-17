@@ -44,7 +44,7 @@ from backends.exllamav3.utils import (
 )
 from backends.exllamav3.vision import clear_image_embedding_cache, image_embedding_cache
 from common.concurrency import iterate_in_threadpool
-from common.config_models import normalize_attn_device, normalize_ngram_dir
+from common.config_models import normalize_ngram_dir
 from common.gen_logging import (
     format_settings,
     log_generation_params,
@@ -252,26 +252,44 @@ class JobGroup:
                 await job.cancel()
 
 
-def layer_split_attn_device(model, attn_device):
+def warn_if_legacy_pinned_attention(
+    model: Any,
+    *,
+    use_tp: bool,
+    gpu_count: int,
+    gpu_split: Optional[List[float]] = None,
+    autosplit_reserve: Optional[List[float]] = None,
+) -> bool:
     """
-    The attn_device to load a layer split with: None for a model without
-    attention layers that share K/V pools (it has no effect there). Refuses
-    "local" on an ExLlamaV3 that can only pin them to one GPU, which would
-    otherwise fail deep in the load on torch.device("local").
+    Warn when a multi-GPU layer split runs against an older ExLlamaV3 build that
+    still marks shared-KV attention layers with caps["attn_device"] (silently
+    pinning them to the first active GPU now that TabbyAPI no longer passes
+    attn_device).
     """
 
-    pinned = [m for block in model.modules for m in block if "attn_device" in m.caps]
-    if not pinned:
-        xlogger.info("attn_device only applies to models whose layers share K/V pools; ignored.")
-        return None
-    if attn_device == "local":
-        if not all(hasattr(m, "split_local") for m in pinned):
-            raise ValueError(
-                "attn_device: local needs an ExLlamaV3 with local attention, which the "
-                "installed one lacks. Set a GPU index or leave attn_device unset."
-            )
-        xlogger.info("Keeping each attention layer on its own layer's GPU (attn_device: local).")
-    return attn_device
+    if use_tp:
+        return False
+    if gpu_split:
+        active_gpus = sum(1 for memory in gpu_split[:gpu_count] if memory > 0)
+    elif autosplit_reserve:
+        active_gpus = sum(
+            1
+            for i in range(gpu_count)
+            if (autosplit_reserve[i] if i < len(autosplit_reserve) else 0) >= 0
+        )
+    else:
+        active_gpus = gpu_count
+    if active_gpus <= 1:
+        return False
+    modules = getattr(model, "modules", None) or ()
+    if any(getattr(m, "caps", {}).get("attn_device") for block in modules for m in block):
+        xlogger.warning(
+            "This ExLlamaV3 build pins shared-KV attention layers to the first active GPU "
+            "by default (attn_device was removed from TabbyAPI). Update exllamav3 to a build "
+            "with always-on local per-GPU attention for optimal multi-GPU performance."
+        )
+        return True
+    return False
 
 
 def apply_ngram_ram(params: Any, *, full: bool, scales: bool, tensor_parallel: bool) -> None:
@@ -475,7 +493,6 @@ class ExllamaV3Container:
     gpu_split: Optional[List[float]] = None
     gpu_split_auto: bool = True
     draft_gpu_split: Optional[List[float]] = None
-    attn_device: Optional[Union[int, str]] = None
     host_torch_threads: Optional[int] = None
     autosplit_reserve: Optional[List[float]]
     use_tp: bool = False
@@ -813,11 +830,6 @@ class ExllamaV3Container:
         gpu_device_list = list(range(0, gpu_count))
         use_tp = unwrap(kwargs.get("tensor_parallel"), False)
 
-        # Device for the attention layers of models whose layers share K/V pools
-        # (DeepSeek-V4.1): a GPU index, or "local" to keep each one with its layer.
-        # Checked against the model once the split is known (below)
-        self.attn_device = normalize_attn_device(kwargs.get("attn_device"))
-
         # Reserve VRAM per GPU. Read for every split mode
         default_reserve = [96]
         autosplit_reserve_megabytes = unwrap(kwargs.get("autosplit_reserve"), default_reserve)
@@ -831,8 +843,6 @@ class ExllamaV3Container:
         if gpu_count == 1:
             self.gpu_split_auto = False
             xlogger.info("Disabling GPU split because one GPU is in use.")
-            # Every layer is on the one GPU
-            self.attn_device = None
         else:
             # Set tensor parallel
             if use_tp:
@@ -848,9 +858,6 @@ class ExllamaV3Container:
 
                 # TP has its own autosplit loader
                 self.gpu_split_auto = False
-
-                if self.attn_device is not None:
-                    xlogger.warning("attn_device only applies to layer splits and is ignored.")
 
                 # The sparse drafting head only exists for layer-split loads
                 if self.sparse_draft_head:
@@ -871,9 +878,6 @@ class ExllamaV3Container:
             elif gpu_split_auto and not self.use_tp:
                 # Otherwise fallback to autosplit settings
                 self.gpu_split_auto = gpu_split_auto
-
-            if self.attn_device is not None and not self.use_tp:
-                self.attn_device = layer_split_attn_device(self.model, self.attn_device)
 
         # A manual split states how much of each GPU to use, and exllamav3 takes
         # either a reserve or a split, so the reserve is dropped for that model
@@ -1531,6 +1535,13 @@ class ExllamaV3Container:
             split_mode = "autosplit"
 
         xlogger.info(f"Loading model {self.model_dir} ({split_mode})")
+        warn_if_legacy_pinned_attention(
+            self.model,
+            use_tp=self.use_tp,
+            gpu_count=torch.cuda.device_count(),
+            gpu_split=self.gpu_split,
+            autosplit_reserve=self.autosplit_reserve,
+        )
 
         # The draft model is handed to the main load so the autosplit budgets
         # for what the drafter reads off the target (DFlash taps hidden states
@@ -1544,12 +1555,6 @@ class ExllamaV3Container:
             max_chunk_size=self.chunk_size,
             max_batch_size=self.max_batch_size,
             draft_model=self.draft_model if self.use_draft_model else None,
-            # Only when set, so exllamav3 versions without the parameter still load
-            **(
-                {"attn_device": self.attn_device}
-                if self.attn_device is not None and not self.use_tp
-                else {}
-            ),
         ):
             if value:
                 yield value
