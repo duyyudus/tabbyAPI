@@ -5,7 +5,13 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from time import time
 from typing import ClassVar, List, Literal, Optional, Union
 
-from common.config_models import ATTN_DEVICE, CPU_MOE_SLOTS, NGRAM_DIR, LoggingConfig
+from common.config_models import (
+    ATTN_DEVICE,
+    CPU_MOE_SLOTS,
+    CPU_MOE_SPLIT,
+    NGRAM_DIR,
+    LoggingConfig,
+)
 from common.logger import xlogger
 from common.tabby_config import config
 
@@ -106,7 +112,7 @@ class DraftModelLoadRequest(_WarnOnUnknownFields):
     # Config arguments
     draft_mode: Optional[Literal["model", "disabled", "mtp", "ngram"]] = None
     draft_cache_mode: Optional[str] = None
-    draft_cpu_moe_split_experts: Optional[int] = Field(default=None, ge=0)
+    draft_cpu_moe_split_experts: CPU_MOE_SPLIT = None
     draft_num_tokens: Optional[int] = None
     dynamic_draft: Optional[bool] = None
     draft_confidence: Optional[float] = Field(
@@ -217,7 +223,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     ngram_prefetch_ahead: Optional[bool] = None
     embed_stream_from_disk: Optional[bool] = None
     cpu_moe_offload_layers: Optional[int] = None
-    cpu_moe_split_experts: Optional[int] = None
+    cpu_moe_split_experts: CPU_MOE_SPLIT = None
     cpu_moe_threads: Optional[int] = None
     cpu_moe_prefill_slots: CPU_MOE_SLOTS = None
     cpu_moe_decode_slots: CPU_MOE_SLOTS = None

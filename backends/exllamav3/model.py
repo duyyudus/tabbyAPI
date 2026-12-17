@@ -60,6 +60,7 @@ from common.errors import (
     LoopDetectedError,
     validate_context_requirements,
 )
+from common.config_models import cpu_moe_split_is_enabled, normalize_cpu_moe_split
 from common.logger import xlogger
 from common.metrics import MetricsManager
 from common.model_meta import read_model_meta
@@ -562,9 +563,21 @@ class ExllamaV3Container:
         # Per-layer expert split: the tail N routed experts of every eligible
         # MoE layer run on the CPU, with dynamic placement keeping hot experts
         # in VRAM
-        cpu_moe_split_experts = unwrap(kwargs.get("cpu_moe_split_experts"), 0)
-        if cpu_moe_split_experts:
-            if self.config.infer_params.moe_cpu_offload:
+        params = self.config.infer_params
+        raw_cpu_split = kwargs.get("cpu_moe_split_experts")
+        cpu_moe_split_experts = (
+            0 if raw_cpu_split is None else normalize_cpu_moe_split(raw_cpu_split)
+        )
+        if cpu_moe_split_experts is None:
+            cpu_moe_split_experts = 0
+        if not isinstance(cpu_moe_split_experts, int) and not hasattr(
+            params, "resolve_moe_cpu_split"
+        ):
+            raise ValueError(
+                "This ExLlamaV3 build does not support per-layer cpu_moe_split_experts specs."
+            )
+        if cpu_moe_split_is_enabled(cpu_moe_split_experts):
+            if params.moe_cpu_offload:
                 raise ValueError(
                     "cpu_moe_split_experts and cpu_moe_offload_layers are "
                     "mutually exclusive: the split offloads part of every MoE "
@@ -572,33 +585,42 @@ class ExllamaV3Container:
                 )
             if unwrap(kwargs.get("tensor_parallel"), False):
                 raise ValueError("cpu_moe_split_experts is not supported with tensor parallelism.")
-            self.config.infer_params.moe_cpu_split = cpu_moe_split_experts
+            params.moe_cpu_split = cpu_moe_split_experts
 
         # MTP shares the target's config. Leave the engine's environment override
         # and fallback to the target split intact unless a draft value is explicit.
         draft_args = unwrap(kwargs.get("draft_model"), {})
         draft_mode = unwrap(draft_args.get("draft_mode"), "model")
-        params = self.config.infer_params
         draft_split = draft_args.get("draft_cpu_moe_split_experts")
         if draft_mode == "mtp" and draft_split is not None:
-            if not isinstance(draft_split, int) or isinstance(draft_split, bool) or draft_split < 0:
-                raise ValueError("draft_cpu_moe_split_experts must be a non-negative integer.")
-            if not hasattr(params, "draft_moe_cpu_split"):
-                raise ValueError(
-                    "This ExLlamaV3 build does not support draft_cpu_moe_split_experts."
-                )
-            if draft_split and (params.moe_cpu_offload or kwargs.get("tensor_parallel")):
-                raise ValueError(
-                    "draft_cpu_moe_split_experts is incompatible with cpu_moe_offload_layers "
-                    "and tensor parallelism."
-                )
-            params.draft_moe_cpu_split = draft_split
-            xlogger.info(f"Using draft_cpu_moe_split_experts={draft_split} for MTP.")
+            draft_split = normalize_cpu_moe_split(draft_split)
+            if draft_split is not None:
+                if not hasattr(params, "draft_moe_cpu_split"):
+                    raise ValueError(
+                        "This ExLlamaV3 build does not support draft_cpu_moe_split_experts."
+                    )
+                if not isinstance(draft_split, int) and not hasattr(
+                    params, "resolve_moe_cpu_split"
+                ):
+                    raise ValueError(
+                        "This ExLlamaV3 build does not support per-layer "
+                        "draft_cpu_moe_split_experts specs."
+                    )
+                if cpu_moe_split_is_enabled(draft_split) and (
+                    params.moe_cpu_offload or kwargs.get("tensor_parallel")
+                ):
+                    raise ValueError(
+                        "draft_cpu_moe_split_experts is incompatible with cpu_moe_offload_layers "
+                        "and tensor parallelism."
+                    )
+                params.draft_moe_cpu_split = draft_split
+                xlogger.info(f"Using draft_cpu_moe_split_experts={draft_split} for MTP.")
 
+        split_enabled = getattr(params, "is_moe_cpu_split_enabled", cpu_moe_split_is_enabled)
         cpu_moe_enabled = (
             params.moe_cpu_offload
-            or params.moe_cpu_split
-            or (draft_mode == "mtp" and getattr(params, "draft_moe_cpu_split", None))
+            or split_enabled(params.moe_cpu_split)
+            or (draft_mode == "mtp" and split_enabled(getattr(params, "draft_moe_cpu_split", None)))
         )
 
         # Worker thread count for both CPU MoE modes; None defers to the

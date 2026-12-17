@@ -1,3 +1,4 @@
+import re
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -27,6 +28,111 @@ def validate_cpu_moe_slots(value) -> Optional[int]:
 
 
 CPU_MOE_SLOTS = Annotated[Optional[int], Field(ge=1, le=8), BeforeValidator(validate_cpu_moe_slots)]
+
+_CPU_MOE_SPLIT_RANGE_RE = re.compile(r"^(\d+)(?:(?:-|\.\.)(\d+))?$")
+_CPU_MOE_SPLIT_MAX_LAYER = 4096
+
+
+def normalize_cpu_moe_split(value):
+    """
+    Validate and normalize cpu_moe_split_experts / draft_cpu_moe_split_experts:
+    None (unset), a non-negative integer, a list of non-negative integers indexed
+    by layer id, or a per-layer range spec such as
+    "0-16:98,17-23:142,24-29:115,30-34:78,35-39:98". Also normalizes CLI lists
+    produced by argparse's nargs="+" (e.g. ["115"], ["0-16:98,17-23:142"], or
+    ["56", "80", "96"]).
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("CPU MoE split must be a non-negative int, list[int], or per-layer spec")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError("CPU MoE split must be non-negative")
+        return value
+    if isinstance(value, list):
+        if not value:
+            raise ValueError("CPU MoE split list cannot be empty")
+        if len(value) - 1 > _CPU_MOE_SPLIT_MAX_LAYER:
+            raise ValueError(
+                f"CPU MoE split list length {len(value)} exceeds maximum "
+                f"{_CPU_MOE_SPLIT_MAX_LAYER + 1}"
+            )
+        if len(value) == 1 and isinstance(value[0], str):
+            return normalize_cpu_moe_split(value[0])
+        if all(isinstance(item, str) for item in value):
+            stripped = [item.strip() for item in value]
+            if any(":" in item or "," in item for item in stripped):
+                return normalize_cpu_moe_split(",".join(stripped))
+            out = []
+            for item in stripped:
+                if not (item.isascii() and item.isdigit()):
+                    raise ValueError(f"Invalid CPU MoE split list entry: {item!r}")
+                out.append(int(item))
+            return out
+        out = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                raise ValueError("CPU MoE split list entries must be non-negative integers")
+            out.append(item)
+        return out
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if ":" not in text:
+            if text.isascii() and text.isdigit():
+                return int(text)
+            raise ValueError(f"Invalid CPU MoE split spec: {value!r}")
+        for part in text.split(","):
+            seg = part.strip()
+            if not seg or ":" not in seg:
+                raise ValueError(f"Invalid CPU MoE split segment: {part!r}")
+            lhs, rhs = (s.strip() for s in seg.split(":", 1))
+            if not (rhs.isascii() and rhs.isdigit()):
+                raise ValueError(f"Invalid CPU MoE split count: {rhs!r}")
+            if lhs == "*":
+                continue
+            m = _CPU_MOE_SPLIT_RANGE_RE.match(lhs)
+            if not m:
+                raise ValueError(f"Invalid CPU MoE split layer selector: {lhs!r}")
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) is not None else a
+            if b < a:
+                raise ValueError(f"Reversed CPU MoE split layer range: {lhs!r}")
+            if b > _CPU_MOE_SPLIT_MAX_LAYER:
+                raise ValueError(
+                    f"CPU MoE split layer index {b} exceeds maximum {_CPU_MOE_SPLIT_MAX_LAYER}"
+                )
+        return text
+    raise ValueError(f"Unsupported CPU MoE split value: {value!r}")
+
+
+def cpu_moe_split_is_enabled(value) -> bool:
+    """True when a normalized CPU MoE split (or engine-parsed dict/spec) offloads any expert."""
+
+    if value is None:
+        return False
+    enabled_fn = getattr(value, "enabled", None)
+    if callable(enabled_fn):
+        return bool(enabled_fn())
+    if isinstance(value, dict):
+        return any(not isinstance(v, bool) and isinstance(v, int) and v > 0 for v in value.values())
+    value = normalize_cpu_moe_split(value)
+    if value is None:
+        return False
+    if isinstance(value, int):
+        return value > 0
+    if isinstance(value, list):
+        return any(v > 0 for v in value)
+    return any(int(seg.split(":", 1)[1].strip()) > 0 for seg in value.split(","))
+
+
+CPU_MOE_SPLIT = Annotated[
+    Optional[Union[int, str, List[int]]],
+    BeforeValidator(normalize_cpu_moe_split),
+]
 
 
 def normalize_attn_device(value):
@@ -427,16 +533,17 @@ class ModelConfig(BaseConfigModel):
             "Mutually exclusive with cpu_moe_split_experts."
         ),
     )
-    cpu_moe_split_experts: Optional[int] = Field(
+    cpu_moe_split_experts: CPU_MOE_SPLIT = Field(
         0,
         description=(
             "Number of routed experts per MoE layer to offload to CPU inference\n"
-            "(default: 0). Unlike cpu_moe_offload_layers, this splits every MoE\n"
-            "layer instead of offloading whole layers: the coldest experts are\n"
-            "kept in system RAM and computed on the CPU, overlapping each\n"
-            "layer's own GPU compute, with dynamic placement keeping hot\n"
-            "experts in VRAM. Mutually exclusive with cpu_moe_offload_layers;\n"
-            "not supported with tensor parallelism."
+            "(default: 0). Accepts a single non-negative integer, a per-layer list,\n"
+            "or a range spec such as '0-16:98,17-23:142,24-29:115,30-34:78,35-39:98'.\n"
+            "Unlike cpu_moe_offload_layers, this splits every MoE layer instead of\n"
+            "offloading whole layers: the coldest experts are kept in system RAM and\n"
+            "computed on the CPU, overlapping each layer's own GPU compute, with\n"
+            "dynamic placement keeping hot experts in VRAM. Mutually exclusive with\n"
+            "cpu_moe_offload_layers; not supported with tensor parallelism."
         ),
     )
     cpu_moe_threads: Optional[int] = Field(
@@ -878,13 +985,14 @@ class DraftModelConfig(BaseConfigModel):
             "(e.g. Gemma4 assistant drafters), which follow the target's split."
         ),
     )
-    draft_cpu_moe_split_experts: Optional[int] = Field(
+    draft_cpu_moe_split_experts: CPU_MOE_SPLIT = Field(
         None,
-        ge=0,
         description=(
-            "CPU experts per MTP layer (draft_mode: mtp). Zero disables the draft split.\n"
-            "Leave blank to use EXL3_DRAFT_MOE_CPU_SPLIT if set, otherwise inherit\n"
-            "model.cpu_moe_split_experts. Requires a fork with MTP split support."
+            "CPU experts per MTP layer (draft_mode: mtp). Accepts a non-negative\n"
+            "integer, a per-layer list, or a spec such as '0:56,1:80,2:96'. Zero\n"
+            "disables the draft split. Leave blank to use EXL3_DRAFT_MOE_CPU_SPLIT\n"
+            "if set, otherwise inherit model.cpu_moe_split_experts. Requires a fork\n"
+            "with MTP split support."
         ),
     )
     draft_num_tokens: Optional[int] = Field(
