@@ -17,7 +17,7 @@ from common.errors import (
     tool_choice_exception_handler,
 )
 from common.networking import get_global_depends
-from common.optional_dependencies import package_version_info
+from common.optional_dependencies import package_version_info, server_build_info
 from common.tabby_config import config
 from endpoints.Kobold import router as KoboldRouter
 from endpoints.OAI import router as OAIRouter
@@ -31,6 +31,9 @@ def setup_app(host: Optional[str] = None, port: Optional[int] = None):
     # The status page reports the backend's version and commit. Read now, so a
     # source checkout updated while the server runs doesn't misreport it
     package_version_info("exllamav3")
+
+    # The same goes for this server's own, in /props
+    server_build_info()
 
     app = FastAPI(
         title="TabbyAPI",

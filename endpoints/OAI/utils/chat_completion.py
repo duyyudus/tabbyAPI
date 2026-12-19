@@ -650,6 +650,17 @@ def resolve_template_vars(data: ChatCompletionRequest, container) -> dict:
     }
 
 
+def request_template_vars(data: ChatCompletionRequest, container) -> dict:
+    """Everything a request passes to the chat template, other than its messages."""
+
+    return {
+        **resolve_template_vars(data, container),
+        "add_generation_prompt": data.add_generation_prompt,
+        "tools": data.model_dump()["tools"],
+        "functions": data.functions,
+    }
+
+
 def normalize_message_roles(data: ChatCompletionRequest):
     """
     Map the OpenAI "developer" role onto "system". Most chat templates only know
@@ -845,18 +856,8 @@ async def apply_chat_template(data: ChatCompletionRequest, turn_instruction: Opt
 
     normalize_message_roles(data)
 
-    # Locally store tools dict
-    tools = data.model_dump()["tools"]
-
     try:
-        data.template_vars = resolve_template_vars(data, model.container)
-        data.template_vars.update(
-            {
-                "add_generation_prompt": data.add_generation_prompt,
-                "tools": tools,
-                "functions": data.functions,
-            }
-        )
+        data.template_vars = request_template_vars(data, model.container)
 
         continued_message_text = None
         original_final_message = None

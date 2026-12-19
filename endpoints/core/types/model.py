@@ -362,10 +362,40 @@ class ModelLoadResponse(BaseModel):
     status: str
 
 
+class ModelDefaultSamplerParams(BaseModel):
+    """
+    The sampling values a request gets when it doesn't set them, under
+    llama.cpp's names and meanings. Only settings the backend implements.
+    """
+
+    temperature: float
+    top_k: int = Field(description="0 turns it off")
+    top_p: float
+    min_p: float
+    repeat_penalty: float
+    repeat_last_n: Optional[int] = Field(
+        None,
+        description=(
+            "Tokens the penalties look back on: -1 is the whole context, 0 none. Left out "
+            "when repetition_decay fades them out past that, which llama.cpp can't express"
+        ),
+    )
+    presence_penalty: float
+    frequency_penalty: float
+    xtc_probability: float
+    xtc_threshold: float
+    dry_multiplier: float
+    dry_base: float
+    dry_allowed_length: int
+    dry_penalty_last_n: int = Field(description="Tokens DRY scans: -1 is the whole context")
+    max_tokens: int = Field(description="-1 generates until the context is full")
+
+
 class ModelDefaultGenerationSettings(BaseModel):
     """Contains default generation settings for model props."""
 
     n_ctx: int
+    params: Optional[ModelDefaultSamplerParams] = None
 
 
 class ModelPropsModalities(BaseModel):
@@ -373,15 +403,47 @@ class ModelPropsModalities(BaseModel):
 
     vision: bool = False
 
+    # No endpoint takes audio or video input, whatever the model supports
+    audio: bool = False
+    video: bool = False
+
+
+class ModelChatTemplateCaps(BaseModel):
+    """
+    What a chat completions request can use with the loaded model's chat
+    template, under llama.cpp's names. Found by rendering test conversations
+    the way requests are; one that couldn't be settled is left out.
+    """
+
+    supports_string_content: Optional[bool] = None
+    supports_typed_content: Optional[bool] = None
+    supports_tools: Optional[bool] = None
+    supports_tool_calls: Optional[bool] = None
+    supports_parallel_tool_calls: Optional[bool] = None
+    supports_system_role: Optional[bool] = None
+    supports_preserve_reasoning: Optional[bool] = Field(
+        None, description="Reasoning of all past assistant turns can be kept, not only the latest"
+    )
+    supports_reasoning_effort: Optional[bool] = None
+    supports_object_arguments: Optional[bool] = Field(
+        None, description="Tool call arguments are accepted as an object, not only a JSON string"
+    )
+
 
 class ModelPropsResponse(BaseModel):
     """
     Represents a model props response, in the shape of llama-server's /props so
-    clients written for it can discover the context size and modalities.
+    clients written for it can discover the context size and capabilities.
     """
 
     total_slots: int = 1
     model_path: str = ""
+    model_alias: str = Field("", description="The model's id in /v1/models")
+    model_ftype: Optional[str] = Field(
+        None, description="Quantization, if config.json gives it", examples=["exl3 4.0bpw"]
+    )
     chat_template: str = ""
+    chat_template_caps: Optional[ModelChatTemplateCaps] = None
     default_generation_settings: ModelDefaultGenerationSettings
     modalities: ModelPropsModalities = Field(default_factory=ModelPropsModalities)
+    build_info: str = Field("", examples=["tabbyAPI 0.0.1 (c2381e3)"])

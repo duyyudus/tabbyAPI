@@ -102,6 +102,42 @@ def refresh_dependencies():
     package_version_info.cache_clear()
 
 
+def _git_commit(repository: pathlib.Path) -> Optional[str]:
+    """The short commit a source checkout is at. None without a checkout or git."""
+
+    if not (repository / ".git").exists():
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return result.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+@functools.cache
+def server_build_info() -> str:
+    """
+    This server's own version and git commit, e.g. "tabbyAPI 0.0.1 (c2381e3)",
+    with whichever of the two is available. Cached like package_version_info:
+    the first call, at startup, fixes it.
+    """
+
+    build_info = "tabbyAPI"
+    try:
+        build_info += f" {package_version('tabbyAPI')}"
+    except PackageNotFoundError:
+        pass
+
+    commit = _git_commit(pathlib.Path(__file__).resolve().parent.parent)
+    return f"{build_info} ({commit})" if commit else build_info
+
+
 @functools.cache
 def package_version_info(package_name: str) -> Optional[dict]:
     """
@@ -131,18 +167,4 @@ def package_version_info(package_name: str) -> Optional[dict]:
         except PackageNotFoundError:
             pass
 
-    commit = None
-    if (package_dir.parent / ".git").exists():
-        try:
-            result = subprocess.run(
-                ["git", "rev-parse", "--short", "HEAD"],
-                cwd=package_dir.parent,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            commit = result.stdout.strip() or None
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    return {"version": version_str, "commit": commit}
+    return {"version": version_str, "commit": _git_commit(package_dir.parent)}

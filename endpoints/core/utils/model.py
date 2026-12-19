@@ -5,7 +5,7 @@ import pathlib
 import shutil
 import types
 from asyncio import CancelledError
-from typing import Literal, Optional, Union, get_args, get_origin
+from typing import Awaitable, Callable, Literal, Optional, Union, get_args, get_origin
 
 import aiofiles
 from annotated_types import Ge, Gt, Le, Lt, MultipleOf
@@ -15,15 +15,18 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.tokens import CommentToken
 
 from common import model
+from common.logger import xlogger
 from common.networking import get_generator_error, handle_request_disconnect
 from common.model_meta import is_model_dir, read_model_meta
+from common.sampling import BaseSamplerRequest
 from common.tabby_config import config
 from common.config_models import DraftModelConfig, ModelConfig
 from common.templating import get_all_templates
-from common.utils import deep_merge_dict
+from common.utils import deep_merge_dict, unwrap
 from endpoints.core.types.model import (
     DraftModelLoadRequest,
     ModelCard,
+    ModelDefaultSamplerParams,
     ModelList,
     ModelLoadConfigResponse,
     ModelLoadConfigSaveResponse,
@@ -180,6 +183,61 @@ def get_current_model():
     model_card = model.container.model_info()
 
     return model_card
+
+
+async def get_loaded_model_id(list_models: Callable[[], Awaitable[ModelList]]) -> str:
+    """The loaded model's id in /v1/models, which list_models gives as the caller sees it."""
+
+    root = pathlib.Path(config.model.model_dir).resolve()
+    loaded_path = model.container.model_dir.resolve()
+
+    # The full list names a model that is a symlink out of model_dir by the link
+    if not loaded_path.is_relative_to(root):
+        for card in (await list_models()).data:
+            if (root / card.id).resolve() == loaded_path:
+                return card.id
+
+    return relative_model_id(loaded_path, root)
+
+
+def get_default_sampler_params() -> Optional[ModelDefaultSamplerParams]:
+    """
+    The sampling values a request that sets none of them runs with, resolved
+    as a request's are: defaults, then the sampler overrides. Converted to
+    llama.cpp's meanings. None when the overrides are invalid, which fails
+    every request.
+    """
+
+    try:
+        params = BaseSamplerRequest()
+
+        penalty_range = unwrap(params.penalty_range, -1)
+        repeat_last_n = max(penalty_range, -1)
+        if penalty_range >= 0 and params.repetition_decay:
+            repeat_last_n = None
+
+        return ModelDefaultSamplerParams(
+            temperature=params.temperature,
+            top_k=params.top_k,
+            top_p=params.top_p,
+            min_p=params.min_p,
+            repeat_penalty=params.repetition_penalty,
+            repeat_last_n=repeat_last_n,
+            presence_penalty=params.presence_penalty,
+            frequency_penalty=params.frequency_penalty,
+            xtc_probability=params.xtc_probability,
+            xtc_threshold=params.xtc_threshold,
+            dry_multiplier=params.dry_multiplier,
+            dry_base=params.dry_base,
+            dry_allowed_length=params.dry_allowed_length,
+            # dry_range uses 0 for the whole context
+            dry_penalty_last_n=params.dry_range if params.dry_range > 0 else -1,
+            # Unset or 0 fills up the context
+            max_tokens=params.max_tokens or -1,
+        )
+    except (TypeError, ValueError) as exc:
+        xlogger.warning(f"Could not resolve the default sampling parameters: {exc}")
+        return None
 
 
 def get_dummy_models():

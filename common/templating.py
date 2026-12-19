@@ -100,6 +100,10 @@ class PromptTemplate:
     raw_template: str
     template: Template
 
+    # What chat_template_caps found by test renders, kept with the template so
+    # that a model load or a template switch, which make a new one, start over
+    caps: Optional[dict] = None
+
     # One environment shared by every template. Don't register anything
     # template-specific on it.
     environment: ImmutableSandboxedEnvironment = _create_environment()

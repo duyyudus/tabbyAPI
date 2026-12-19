@@ -109,6 +109,23 @@ class HuggingFaceConfig(BaseModel):
         else:
             return None
 
+    def quant_description(self) -> Optional[str]:
+        """
+        The quantization in a few words, e.g. "exl3 4.0bpw". None when
+        config.json names no quantization method.
+        """
+
+        method = self.quant_method()
+        if not method:
+            return None
+
+        # exl3 quants with a bitrate per layer give their average instead
+        for key in ("bits", "avg_bits"):
+            bits = self.quantization_config.get(key)
+            if isinstance(bits, (int, float)) and not isinstance(bits, bool):
+                return f"{method} {float(bits)}bpw"
+        return str(method)
+
     def sampler_defaults(self) -> Dict[str, Union[int, float]]:
         """
         The sampling parameters the file sets, keyed by TabbyAPI sampler name.

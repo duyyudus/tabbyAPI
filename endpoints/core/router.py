@@ -3,7 +3,7 @@ import os
 import pathlib
 from typing import Optional
 from common.multimodal import MultimodalEmbeddingWrapper
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -22,10 +22,12 @@ from common.tabby_config import config
 from common.templating import PromptTemplate, TemplateLoadError, get_all_templates
 from common.utils import unwrap
 from common.health import HealthManager
-from common.optional_dependencies import package_version_info
+from common.optional_dependencies import package_version_info, server_build_info
 from common.status_display import status_display
 from common.metrics import MetricsManager
 from endpoints.OAI.utils.chat_completion import format_messages_with_template
+from endpoints.OAI.utils.common_ import _is_loaded_model
+from endpoints.OAI.utils.template_caps import get_chat_template_caps
 from endpoints.core.types.auth import AuthPermissionResponse
 from endpoints.core.types.download import DownloadRequest, DownloadResponse
 from endpoints.core.types.lora import LoraList, LoraLoadRequest, LoraLoadResponse
@@ -65,8 +67,10 @@ from endpoints.core.utils.lora import get_active_loras, get_lora_list
 from endpoints.core.utils.model import (
     get_current_model,
     get_current_model_list,
+    get_default_sampler_params,
     get_dummy_models,
     get_load_option_schema,
+    get_loaded_model_id,
     get_model_list,
     get_model_load_config,
     save_model_load_config,
@@ -175,26 +179,63 @@ async def current_model() -> ModelCard:
     return get_current_model()
 
 
-@router.get("/props", dependencies=[Depends(check_api_key), Depends(check_model_container)])
-async def model_props() -> ModelPropsResponse:
+@router.get(
+    "/props",
+    dependencies=[Depends(check_api_key)],
+    response_model_exclude_none=True,
+)
+async def model_props(
+    request: Request,
+    model_id: Optional[str] = Query(
+        None,
+        alias="model",
+        description=(
+            "The model to describe, the loaded one by default. Another model is an error: "
+            "this never loads one."
+        ),
+    ),
+) -> ModelPropsResponse:
     """
     Returns specific properties of a model for clients.
 
     To get all properties, use /v1/model instead.
     """
 
+    if model_id and not _is_loaded_model(model_id):
+        # A dummy name stands for whichever model is loaded, as in requests
+        is_dummy = config.model.use_dummy_models and model_id in {
+            card.id for card in get_dummy_models()
+        }
+        if not (is_dummy and model.container):
+            # Only what /v1/models shows this caller counts as known
+            listed = await list_models(request)
+            known = any(card.id == model_id for card in listed.data)
+            error_message = handle_request_error(
+                "model is not loaded" if known else f"model '{model_id}' not found",
+                exc_info=False,
+            ).error.message
+
+            raise HTTPException(400, error_message)
+
+    await check_model_container()
+
     current_model_card = get_current_model()
     resp = ModelPropsResponse(
         total_slots=current_model_card.parameters.max_batch_size,
         model_path=str(model.container.model_dir),
+        model_alias=await get_loaded_model_id(lambda: list_models(request)),
+        model_ftype=model.container.hf_model.hf_config.quant_description(),
         default_generation_settings=ModelDefaultGenerationSettings(
             n_ctx=current_model_card.parameters.max_seq_len,
+            params=get_default_sampler_params(),
         ),
         modalities=ModelPropsModalities(vision=bool(current_model_card.parameters.use_vision)),
+        build_info=server_build_info(),
     )
 
     if current_model_card.parameters.prompt_template_content:
         resp.chat_template = current_model_card.parameters.prompt_template_content
+        resp.chat_template_caps = await get_chat_template_caps()
 
     return resp
 
